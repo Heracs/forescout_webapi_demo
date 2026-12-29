@@ -38,7 +38,6 @@ code, .mac, pre { font-family: var(--mono); }
 .navbar-links { gap: 0; }
 .navbar-links > * { padding: 16px 14px; white-space: nowrap; }
 .navbar-links a:hover, .navbar-links .active { background: #1a405e; box-shadow: inset 0 -3px #47c7bd; }
-.navbar-links .disabled { color: #a0b5c9; }
 .badge { margin-left: auto; padding: 4px 11px; border-radius: 5px; font-size: 13px;
          white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .badge-info { background: #154656; color: #befff2; }
@@ -120,6 +119,23 @@ body:has(#inspector.is-expanded) { overflow: hidden; }
 #list-checks [data-previous] small { display: none; }
 #pending-cleanups { margin-top: 10px; font-size: 13px; }
 #pending-cleanups .btn { margin-top: 6px; }
+
+/* 终端属性演示 */
+.address-mode, .event-address { display: flex; align-items: center; gap: 12px; }
+.address-mode label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.address-mode input { accent-color: var(--accent); }
+.address-mode label:has(:disabled), #event-form small { color: var(--muted); font-weight: 400; }
+.event-address button { flex: none; }
+#event-form > h2, #event-config { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+#event-form input:disabled { background: var(--soft); }
+#event-location:not(:empty) { color: var(--accent); }
+#event-confirm { margin: 14px 0 0; }
+#event-confirm p { margin-top: 5px; }
+#event-config summary { font-weight: 600; color: var(--accent); }
+#event-mapping [data-event="fields"] { margin: 10px 0; }
+#event-mapping select { margin-bottom: 5px; }
+#event-actions .btn { padding-inline: 12px; }
+#event-actions [data-event="query"] { color: var(--accent); }
 
 /* 每条审批记录将目标、业务结论和操作分行，避免横向翻页 */
 #approvals section, .empty-requests { margin-top: 18px; }

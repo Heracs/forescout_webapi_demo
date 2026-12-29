@@ -66,7 +66,7 @@ def _accounts(env):
               <label for="dexapi_account">DEX Account Name</label>
               <input id="dexapi_account" name="dexapi_account" value="{h(env.get('dexapi_account'))}">
             </div>"""
-        role = "查询终端字段" if key == "webapi" else "管理准入列表"
+        role = "查询终端及属性" if key == "webapi" else "管理准入列表和终端属性"
         fields.append(f"""
           <div class="service-title">
             <h3>{label} <span>{role}</span></h3>
@@ -326,6 +326,96 @@ def page_scenario1_admin(data):
                      f'<table class="requests" aria-label="{_GROUPS[key]}">'
                      f'<tbody>{"".join(rows)}</tbody></table></section>')
     return _mac_page(active, "管理审批", left + "</div>", admin=True)
+
+
+def page_security_event(data):
+    active = data["active"]
+    title = "安全事件联动"
+    guide = render_log_placeholder("先预览，再发送",
+        "上报或清除时先查看 DEX 请求 XML。查询终端属性可查看 Web API 返回的 JSON。")
+    desc = """<header class="scenario-desc">
+      <div><h1>第三方安全事件联动</h1>
+        <p>模拟安全系统发现威胁，通过 DEX 更新终端风险属性。请在 Forescout Console 核对策略处置。</p></div>
+    </header>"""
+    left = _event_card(active, data.get("mapping", {})) if active else render_setup_redirect()
+    return render_split_page(active, title, left, guide, scenario_desc=desc, active_nav="security-event")
+
+
+def _event_card(active, mapping):
+    web = active.get("webapi_password_set")
+    dex = active.get("dexapi_password_set")
+    hint = ""
+    if not web or not dex:
+        reason = ("未配置 Web API。可手填属性标签，按 IP 上报或清除。" if not web
+                  else "未配置 DEX。可以查询终端属性，无法上报或清除。")
+        hint = f'<p class="warning-box">{reason} <a href="/setup">前往初始化配置</a></p>'
+    tags = []
+    for key, label, example in (("risk", "风险等级", "Demo_Risk_Level"),
+                                ("threat", "威胁类型", "Demo_Threat_Type"),
+                                ("source", "事件来源", "Demo_Event_Source")):
+        tags.append(f"""<div class="form-group">
+          <label for="tag-{key}">{label}{"（必填）" if key == "risk" else "（可选）"}</label>
+          <input id="tag-{key}" name="{key}" value="{h(mapping.get(key))}" maxlength="128"
+                 placeholder="{example}"{" required" if key == "risk" else ""}>
+        </div>""")
+    return f"""<div class="card" id="security-event" data-environment="{h(active['name'])}"
+        data-web="{int(bool(web))}" data-dex="{int(bool(dex))}">
+      {hint}
+      <form id="event-form" autocomplete="off" method="post">
+        <div class="setup-title">
+          <h2><label for="event-address">目标终端</label></h2>
+          <div class="address-mode" role="radiogroup" aria-label="终端地址类型">
+            <label><input type="radio" name="kind" value="ip" checked>IP 地址</label>
+            <label><input type="radio" name="kind" value="mac"{"" if web else " disabled"}>MAC 地址</label>
+          </div>
+        </div>
+        <div class="form-group event-address">
+          <input id="event-address" name="address" placeholder="IPv4 地址，例如 192.0.2.100" required>
+          <button type="button" data-event="locate" hidden>定位终端</button>
+        </div>
+        <p id="event-location" class="field-hint" role="status"></p>
+        <h2>模拟安全事件</h2>
+        <div class="field-grid">
+          <div class="form-group">
+            <label for="event-source">事件来源 <small hidden>未映射</small></label>
+            <input id="event-source" name="source" value="NDR" maxlength="128">
+          </div>
+          <div class="form-group">
+            <label for="event-level">风险等级</label>
+            <select id="event-level" name="level">
+              <option>HIGH</option><option>MEDIUM</option><option>LOW</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="event-threat">威胁类型 <small hidden>未映射</small></label>
+          <input id="event-threat" name="threat" value="C2 Communication" maxlength="128">
+        </div>
+        <div class="form-actions" id="event-actions">
+          <button type="button" class="btn btn-primary" data-event="preview-update" disabled>上报风险</button>
+          <button type="button" class="btn btn-danger" data-event="preview-clear" disabled>清除风险</button>
+          <button type="button" class="btn" data-event="query" disabled>查询终端属性</button>
+        </div>
+        <p id="event-hint" class="field-hint"></p>
+        <div id="event-confirm" class="warning-box" hidden>
+          <strong></strong><p></p>
+          <div class="form-actions">
+            <button type="button" class="btn btn-primary" data-event="confirm"></button>
+            <button type="button" class="btn" data-event="cancel">取消</button>
+          </div>
+        </div>
+      </form>
+      <div class="form-result" role="status"></div>
+      <details id="event-config"{"" if mapping.get("risk") else " open"}>
+        <summary>Forescout 属性配置</summary>
+        <p class="field-hint">请仅使用演示专用的单值字符串属性。可手填 Property Tag，或读取候选属性后选择。</p>
+        <form id="event-mapping" method="post" autocomplete="off">
+          <button type="button" data-event="fields"{"" if web else " disabled"}>读取 Forescout 属性</button>
+          {"".join(tags)}
+          <button type="submit" class="btn btn-primary">保存属性配置</button>
+        </form>
+      </details>
+    </div>"""
 
 
 def page_placeholder(data, title, description, active_nav):

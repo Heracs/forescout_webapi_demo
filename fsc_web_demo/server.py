@@ -10,8 +10,9 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import __version__, actions, storage
-from .views import page_setup, page_scenario1_request, page_scenario1_admin, page_placeholder, _request_row
+from . import __version__, actions, events, storage
+from .views import (page_setup, page_scenario1_request, page_scenario1_admin,
+                    page_security_event, page_placeholder, _request_row)
 
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {
@@ -91,6 +92,8 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
         elif path == "/setup":
             new = urllib.parse.parse_qs(query).get("new") == ["1"]
             self._html(page_setup(actions.page_data(), new=new))
+        elif path == "/demo/security-event":
+            self._html(page_security_event(actions.page_data()))
         elif path == "/demo/mac-list/request":
             self._html(page_scenario1_request(actions.page_data()))
         elif path in ("/demo/mac-list/admin", "/admin/mac-list/requests"):
@@ -138,6 +141,9 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
         operation = re.fullmatch(r"/setup/(save|switch|disable|enable|delete)", path)
         certificate = re.fullmatch(r"/api/setup/certificate/(inspect|trust|clear)", path)
         action = re.fullmatch(r"/api/scenario/mac-list/([^/]*)/(approve|reject|revoke|confirm)", path)
+        event = re.fullmatch(r"/api/scenario/security-event/([a-z-]+)", path)
+        if event and event[1] in events.OPERATIONS:
+            return self._json(events.run(self._request_context(), event[1], self._parse_form(body)))
         tests = {"/api/setup/test-webapi": "webapi", "/api/setup/test-dexfsapi": "dexapi"}
         list_actions = {"/api/setup/check-list": actions.check_list,
                         "/api/setup/confirm-cleanup": actions.confirm_cleanup}

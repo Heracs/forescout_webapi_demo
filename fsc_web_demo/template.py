@@ -19,18 +19,12 @@ def _navbar(environment, active: str = "") -> str:
     nav_items = [
         ("系统初始化", "/setup", "setup"),
         ("MAC 准入登记", "/demo/mac-list/request", "mac-list"),
-        ("终端查询", "", "host-query"),
-        ("策略重检", "", "policy-recheck"),
+        ("安全事件联动", "/demo/security-event", "security-event"),
     ]
-
-    # Scenario 2 & 3 are disabled (no backend yet)
-    disabled_keys = {"host-query", "policy-recheck"}
 
     links_parts = []
     for label, url, key in nav_items:
-        if key in disabled_keys:
-            links_parts.append(f'<span class="disabled" aria-disabled="true">{h(label)}</span>')
-        elif key == active:
+        if key == active:
             links_parts.append(f'<span class="active" aria-current="page">{h(label)}</span>')
         else:
             links_parts.append(f'<a href="{h(url)}">{h(label)}</a>')

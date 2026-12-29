@@ -1,4 +1,5 @@
 """SQLite 存储。环境配置中的密码始终以混淆值读写。"""
+import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
@@ -8,6 +9,7 @@ from . import config
 
 
 _ACTIVE_STATES = "('pending','processing','approved','unknown')"
+EVENT_KEYS = ("risk", "threat", "source")
 _ENV_TEXT = (
     "name", "description", "server", "webapi_username", "webapi_password",
     "dexapi_account", "dexapi_username", "dexapi_password", "cert_fingerprint",
@@ -150,6 +152,26 @@ def set_save_details(db, enabled):
     db.execute("INSERT OR REPLACE INTO settings VALUES ('save_details', ?)", ("yes" if enabled else "no",))
 
 
+def event_mapping(db, env_id):
+    row = db.execute("SELECT value FROM settings WHERE key=?", (f"event_mapping:{env_id}",)).fetchone()
+    if row:
+        try:
+            mapping = json.loads(row[0])
+            if isinstance(mapping, dict) and all(isinstance(mapping.get(k), str) for k in EVENT_KEYS):
+                return {k: mapping[k] for k in EVENT_KEYS}
+        except (ValueError, RecursionError):
+            pass
+    return {}
+
+
+def set_event_mapping(db, env_id, mapping):
+    key = f"event_mapping:{env_id}"
+    if mapping:
+        db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(mapping)))
+    else:
+        db.execute("DELETE FROM settings WHERE key=?", (key,))
+
+
 def record_test(db, env_id, version, service, summary, outcome, details):
     """在同一短事务更新该版本的摘要和调用日志。"""
     if service not in ("webapi", "dexapi"):
@@ -202,9 +224,11 @@ def list_environments(db):
 
 def delete_environment(db, env_id):
     # 有业务记录时外键会拒绝删除。尚待清理的临时测试记录同样必须保留。
-    db.execute("""DELETE FROM environments WHERE id=? AND NOT EXISTS (
+    deleted = db.execute("""DELETE FROM environments WHERE id=? AND NOT EXISTS (
         SELECT 1 FROM api_logs WHERE environment_id=? AND cleanup_pending=1
     )""", (env_id, env_id))
+    if deleted.rowcount:
+        set_event_mapping(db, env_id, None)
 
 
 def begin_list_check(db, env_id, name, mac):

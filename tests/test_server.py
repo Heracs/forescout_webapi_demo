@@ -108,7 +108,7 @@ def test_one_connection_and_no_secrets_per_page():
     fields = environment()
     with database():
         post("/setup/save", urlencode(fields).encode())
-        for path in ("/setup", "/setup?new=1", "/demo/mac-list/request",
+        for path in ("/setup", "/setup?new=1", "/demo/mac-list/request", "/demo/security-event",
                      "/admin/mac-list/requests", "/demo/mac-list/admin"):
             with patch.object(storage, "_get_conn", wraps=storage._get_conn) as connect:
                 code, _, content = request(path, method="GET")

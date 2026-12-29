@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fsc_web_demo import __version__
 from fsc_web_demo.template import render_setup_redirect
 from fsc_web_demo.views import page_setup, page_scenario1_request, page_scenario1_admin
 
@@ -158,7 +159,7 @@ def test_walkthrough_and_preview_controls():
     data = sample()
     for render in (page_setup, page_scenario1_request, page_scenario1_admin):
         html = render(data)
-        assert "Forescout Web API Demo" in html and "v1.1.0" in html
+        assert "Forescout Web API Demo" in html and f"v{__version__}" in html
         assert '<body data-environment-id="4" data-environment-version="8">' in html
         assert 'id="inspector"' in html and 'id="expand-panel"' in html
         assert 'id="log-panel"' in html and "API 调用过程" in html

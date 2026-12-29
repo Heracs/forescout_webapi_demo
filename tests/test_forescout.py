@@ -318,6 +318,103 @@ def test_webapi_lookup_mac():
     assert result["success"] and result["data"]["lookup"]["matched"] is False
 
 
+def test_dex_field_candidates_use_only_unique_string_tags():
+    risk = dict(name="fsapi_Demo_Risk_Level", type="string", label="Demo Risk Level")
+    repeated = dict(risk, name="fsapi_Duplicate", label="Other")
+    rows = [dict(risk, description=PASSWORD), repeated, repeated,
+            dict(risk, name="unrelated"), dict(risk, name="fsapi_Empty", label=TOKEN.decode()),
+            dict(risk, name="fsapi_NotString", type="number"), dict(risk, name="fsapi_Bad,Tag")]
+    body = json.dumps({"hostFields": rows}).encode()
+    with transport(reply(TOKEN), reply(body)) as send:
+        result = forescout.webapi_dex_fields(*WEB, PIN)
+    check_safe(result)
+    assert result["success"] and result["data"]["properties"] == [
+        dict(name=risk["name"], label=risk["label"], tag="Demo_Risk_Level")]
+    assert send.call_count == 2 and send.call_args.args[2] == "/api/hostfields"
+    assert send.call_args.args[-1] == PIN
+    assert "Demo" not in actions._log_details(result["api_calls"])
+    for items in ([], [{"name": "ip"}]):
+        with transport(reply(TOKEN), reply(json.dumps({"hostFields": items}).encode())):
+            result = forescout.webapi_dex_fields(*WEB)
+        assert result["success"] and result["data"]["properties"] == []
+
+
+def test_host_lookup_ip_and_mac_selected_fields_and_safe_history():
+    ip = "192.0.2.5"
+    fields = {"fsapi_Risk": {"timestamp": 123456, "value": "HIGH", "extra": PASSWORD},
+              "fsapi_Event": {"value": "C2 通信"}, "other": {"value": TOKEN.decode()}}
+    body = json.dumps({"host": dict(ip=ip, mac=MAC, fields=fields, links=[SERVER])}).encode()
+    for mode, address in (("ip", ip), ("mac", "02:00:00:AB:CD:EF")):
+        with transport(reply(TOKEN), reply(body)) as send:
+            result = forescout.webapi_host(*WEB, mode, address, ["Risk", "Event", "Source"], PIN)
+        check_safe(result)
+        assert send.call_count == 2
+        query = send.call_args.args
+        target = ip if mode == "ip" else MAC
+        assert query[2] == f"/api/hosts/{mode}/{target}?fields=ip,mac,fsapi_Risk,fsapi_Event,fsapi_Source"
+        assert query[3]["Authorization"] == TOKEN.decode() and query[4:] == (None, 15, PIN)
+        assert result["success"] and result["data"] == dict(ip=ip, mac=MAC, values={"Risk": "HIGH", "Event": "C2 通信"})
+        call = result["api_calls"][-1]
+        shown = json.loads(call["response"])["host"]["fields"]
+        assert shown == {"fsapi_Risk": dict(value="HIGH", timestamp=123456), "fsapi_Event": dict(value="C2 通信")}
+        shared = forescout.share_call(dict(call, message=f"查询 {MAC} Risk HIGH {ip}"))
+        assert forescout.share_call(shared) == shared and call["copy_response"] == shared["response"]
+        assert not any(value in str(shared) for value in (ip, MAC, "Risk", "HIGH", "C2 通信", "123456"))
+
+
+def test_host_missing_fields_and_sensitive_values():
+    ip = "192.0.2.8"
+    for fields in ({}, {"fsapi_Event": {"value": TOKEN.decode()}}):
+        body = json.dumps({"host": dict(ip=ip, fields=fields)}).encode()
+        with transport(reply(TOKEN), reply(body)):
+            result = forescout.webapi_host(*WEB, "ip", ip, ["Event"])
+        assert result["success"] and result["data"]["ip"] == ip
+        if not fields:
+            assert "未读取" in result["message"] and result["data"]["values"] == {}
+        check_safe(result)
+
+
+def test_locate_and_recheck_rejects_unknown_or_changed_target():
+    ip = "192.0.2.5"
+    host = dict(ip=ip, mac=MAC)
+    with transport(reply(TOKEN), reply(json.dumps({"host": host}).encode())) as send:
+        result = forescout.webapi_host(*WEB, "mac", MAC, expected_ip=ip)
+    assert send.call_count == 2 and send.call_args.args[2].endswith("?fields=ip,mac")
+    assert result["success"] and result["data"]["ip"] == ip
+    for invalid in [dict(mac=MAC), dict(host, ip="192.0.2.9"), dict(host, ip=["192.0.2.5"]),
+                    dict(host, mac="020000000002"), dict(ip=ip), dict(host, ip="224.0.0.1")]:
+        with transport(reply(TOKEN), reply(json.dumps({"host": invalid}).encode())):
+            result = forescout.webapi_host(*WEB, "mac", MAC, expected_ip=ip)
+        assert not result["success"] and not result["data"]
+        assert not result["api_calls"][-1]["response"]
+
+
+def test_host_rejects_invalid_input_before_login():
+    invalid = ["0.0.0.0", "127.0.0.1", "224.0.1.2", "255.255.255.255", "::1", "192.0.2.5?extra"]
+    with transport() as send:
+        for address in invalid:
+            assert not forescout.webapi_host(*WEB, "ip", address)["success"]
+        for tags in (["wrong,field"], ["X", "X"], [""], ["a", "b", "c", "d"], "tag", [None]):
+            assert not forescout.webapi_host(*WEB, "mac", MAC, tags)["success"]
+        assert not forescout.webapi_host(*WEB, "mac", "ff:ff:ff:ff:ff:ff")["success"]
+        send.assert_not_called()
+
+
+def test_host_query_failure_or_wrong_structure():
+    responses = [reply(b"", 403), reply(b"", 404), reply(b"{}"), reply(b"", too_large=True),
+                 reply(b'{"host":{"ip":"192.0.2.8","ip":"192.0.2.5","fields":{}}}'),
+                 reply(b'{"host":{"ip":"192.0.2.8","fields":{}}}'),
+                 reply(b'{"host":{"ip":"192.0.2.5","fields":{"fsapi_Risk":[]}}}')]
+    for response in responses:
+        with transport(reply(TOKEN), response):
+            result = forescout.webapi_host(*WEB, "ip", "192.0.2.5", ["Risk"])
+        assert not result["success"] and not result["data"]
+        check_safe(result)
+    with transport(reply(b"", 401)) as send:
+        assert not forescout.webapi_host(*WEB, "mac", MAC)["success"]
+    send.assert_called_once()
+
+
 @contextmanager
 def mac_demo(details=False):
     with tempfile.TemporaryDirectory() as tmp, patch.multiple(

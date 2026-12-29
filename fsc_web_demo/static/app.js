@@ -19,6 +19,8 @@ if (changes) changes.onmessage = () => {
     document.querySelectorAll("button").forEach(button => { button.disabled = true; });
     document.querySelectorAll('input[type="password"]').forEach(input => { input.value = ""; });
     if (result) result.textContent = "";
+    document.getElementById("event-confirm")?.setAttribute("hidden", "");
+    document.getElementById("event-location")?.replaceChildren();
     panel.replaceChildren();
     latest = [];
     clearFingerprint();
@@ -260,7 +262,8 @@ function historyRow(log) {
     const group = textNode("div", "log-history", "");
     const actions = {approve: "批准", revoke: "撤销", reject: "拒绝", confirm: "人工核对",
         recover: "启动恢复", test_webapi: "Web API 测试", test_dexapi: "DEX 认证",
-        reset_list_checks: "列表检查结果已失效"};
+        reset_list_checks: "列表检查结果已失效", event_update: "上报风险", event_clear: "清除风险",
+        event_locate: "定位终端", event_query: "查询终端属性", event_fields: "读取 DEX 属性"};
     const label = actions[log.action] || log.action.replace("check_list:", "列表检查 · ");
     group.append(textNode("strong", "log-title", label + " · " + log.created_at),
         textNode("div", "log-message", log.summary));
@@ -702,3 +705,188 @@ document.addEventListener("click", event => {
     if (button?.dataset.action) runAction(button.dataset.action, button);
     else if (button?.matches("[data-preview], [data-history]")) inspectCall(button);
 });
+
+// 读取候选后仍允许手填。只在用户选定后同步到原有 Property Tag 输入框。
+function offerProperties(input, properties) {
+    const group = input.closest(".form-group");
+    group.querySelector("select")?.remove();
+    input.hidden = false;
+    input.required = input.name === "risk";
+    if (!properties.length) return;
+    const select = document.createElement("select");
+    select.required = input.required;
+    select.setAttribute("aria-label", group.querySelector("label").textContent);
+    select.add(new Option(input.required ? "请选择风险属性" : "不映射", ""));
+    for (const {tag, label} of properties) select.add(new Option(label + " · " + tag, tag));
+    select.add(new Option("手动填写 Property Tag", "*"));
+    select.value = input.value;
+    if (select.selectedIndex < 0) select.value = "*";
+    input.hidden = select.value !== "*";
+    input.required = select.required && !input.hidden;
+    select.addEventListener("input", () => {
+        input.hidden = select.value !== "*";
+        input.required = select.required && !input.hidden;
+        if (input.hidden) input.value = select.value;
+        else input.focus();
+    });
+    input.before(select);
+}
+
+function setupSecurityEvent(card) {
+    const target = document.getElementById("event-form");
+    const fields = target.elements;
+    const config = document.getElementById("event-mapping");
+    const tags = Array.from(config.querySelectorAll("input"));
+    const confirm = document.getElementById("event-confirm");
+    const locationHint = document.getElementById("event-location");
+    const button = action => card.querySelector('[data-event="' + action + '"]');
+    const web = card.dataset.web === "1", dex = card.dataset.dex === "1";
+    const idle = panel.firstElementChild;
+    let expected = "", pending = null, busy = false;
+
+    function refresh() {
+        const mac = fields.kind.value === "mac";
+        const dirty = tags.some(input => input.value !== input.defaultValue);
+        const ready = !dirty && config.elements.risk.value && fields.address.value.trim();
+        fields.address.placeholder = mac ? "例如 02:00:00:00:00:01" : "IPv4 地址，例如 192.0.2.100";
+        button("locate").hidden = !mac;
+        button("locate").disabled = !web || !fields.address.value.trim();
+        for (const key of ["source", "threat"]) {
+            const input = fields[key];
+            input.disabled = !config.elements[key].defaultValue;
+            input.labels[0].querySelector("small").hidden = !input.disabled;
+        }
+        button("preview-update").disabled = button("preview-clear").disabled = !dex || !ready || (mac && !expected);
+        button("query").disabled = !web || !ready;
+        document.getElementById("event-actions").hidden = Boolean(pending);
+        confirm.hidden = !pending;
+        document.getElementById("event-hint").textContent = pending ? "" :
+            dirty ? "请先保存修改后的属性配置。" :
+            !config.elements.risk.value ? "请先在下方配置风险等级属性。" :
+            mac && !expected ? "请先定位终端，再上报或清除风险。" :
+            dex ? "上报与清除会先预览 XML，确认后才发送。" : "";
+    }
+
+    function reset(changeTarget) {
+        pending = null;
+        if (changeTarget) {
+            expected = "";
+            locationHint.textContent = "";
+        }
+        result.textContent = "";
+        panel.replaceChildren(idle);
+        refresh();
+    }
+
+    async function run(action) {
+        if (busy || stale) return;
+        if (action === "cancel") return reset(false);
+        const preview = action.startsWith("preview-");
+        const writing = action === "confirm";
+        const mac = fields.kind.value === "mac";
+        let body = new URLSearchParams();
+        if (writing) {
+            if (!pending) return;
+            ({action, body} = pending);
+            body.set("confirm", "yes");
+        } else if (action === "mapping") {
+            body = new URLSearchParams(new FormData(config));
+        } else if (action !== "fields") {
+            if (!fields.address.reportValidity()) return;
+            body.set("kind", fields.kind.value);
+            body.set("address", fields.address.value.trim());
+            if (mac && action !== "locate") body.set("expected_ip", expected);
+            if (action === "preview-update") {
+                for (const key of ["level", "threat", "source"]) {
+                    if (!fields[key].disabled) body.set(key, fields[key].value.trim());
+                }
+            }
+        }
+        if (mac && (action === "locate" || action === "query")) {
+            expected = "";
+            locationHint.textContent = "";
+        }
+        pending = null;
+        busy = true;
+        confirm.hidden = true;
+        const enabled = card.querySelectorAll("input:enabled, select:enabled, button:enabled");
+        enabled.forEach(item => { item.disabled = true; });
+        result.textContent = "";
+        panel.replaceChildren(textNode("div", "log-placeholder", preview ? "正在生成预览…" : "正在处理…"));
+        const timeout = action === "clear" ? (mac ? 90000 : 65000) : mac && action === "update" ? 50000 : 30000;
+        try {
+            const {response, data} = await sendRequest("/api/scenario/security-event/" + action,
+                {method: "POST", headers: environmentHeaders(), body}, timeout);
+            if (stale) return;
+            panel.replaceChildren();
+            addCalls(panel, data.api_calls || []);
+            if (!panel.childElementCount) panel.append(idle);
+            panel.scrollTop = 0;
+            if (!response.ok || !data.success) {
+                if (mac && writing) {
+                    expected = "";
+                    locationHint.textContent = "";
+                }
+                showResult(data.message || "操作失败，请核对目标及配置。", false);
+                return;
+            }
+            const info = data.data;
+            if (preview) {
+                const clear = action === "preview-clear";
+                const scope = tags.filter(t => t.value && (clear || t.name === "risk" || body.get(t.name)));
+                pending = {action: clear ? "clear" : "update", body};
+                confirm.querySelector("strong").textContent = card.dataset.environment + " · " +
+                    body.get("address") + (mac ? " → " + expected : "");
+                confirm.querySelector("p").textContent = (clear ? "逐项清除" : "更新") + " " +
+                    scope.map(t => t.value).join("、") + "。将真实调用 DEX，可能触发策略。";
+                button("confirm").textContent = clear ? "确认清除" : "确认上报";
+                button("confirm").className = clear ? "btn btn-danger" : "btn btn-primary";
+            } else if (action === "mapping") {
+                document.body.dataset.environmentVersion = info.version;
+                for (const input of tags) input.defaultValue = input.value = info.mapping[input.name] || "";
+                document.getElementById("event-config").open = false;
+                changes?.postMessage("changed");
+                showResult(data.message, true);
+            } else if (action === "fields") {
+                tags.forEach(input => offerProperties(input, info.properties));
+                showResult(data.message, true);
+            } else {
+                if (mac && (action === "locate" || action === "query")) {
+                    expected = info.ip;
+                    locationHint.textContent = "已定位至 " + expected + "，写入前将再次核对。";
+                }
+                const risk = action === "query" && info.values?.[config.elements.risk.value];
+                showResult(data.message + (risk ? " 当前风险等级为 " + risk + "。" : ""), true);
+                focusPanel();
+            }
+        } catch {
+            if (stale) return;
+            panel.replaceChildren(idle);
+            showResult(writing ? "未收到有效回执，请先核对终端属性，勿重复发送。" : "请求未完成，请核对配置。", false);
+        } finally {
+            busy = false;
+            if (!stale) {
+                enabled.forEach(item => { item.disabled = false; });
+                refresh();
+                if (pending) button("confirm").focus();
+            }
+        }
+    }
+
+    card.addEventListener("click", event => {
+        const action = event.target.closest("[data-event]")?.dataset.event;
+        if (action) run(action);
+    });
+    card.addEventListener("input", event => {
+        if (stale || busy) return;
+        const input = event.target;
+        if (input.name === "kind") fields.address.value = "";
+        reset(input.name === "kind" || input.name === "address" || input.form === config);
+    });
+    target.addEventListener("submit", event => event.preventDefault());
+    config.addEventListener("submit", event => { event.preventDefault(); run("mapping"); });
+    refresh();
+}
+
+const securityEvent = document.getElementById("security-event");
+if (securityEvent) setupSecurityEvent(securityEvent);

@@ -133,6 +133,8 @@ def _save(db, form, current, target, environments):
                   version=old.get("version", 0) + 1)
     if target:
         values["id"] = target["id"]
+        if old["server"] != values["server"]:
+            storage.set_event_mapping(db, target["id"], None)
         if "dexapi_summary" in values:
             storage.invalidate_list_checks(db, target["id"])
     env_id = storage.save_environment(db, values)
@@ -199,6 +201,7 @@ def page_data(include_requests=False):
             if include_requests:
                 requests = storage.get_requests(db, env_id)
         return {"active": active, "environments": environments, "requests": requests,
+                "mapping": storage.event_mapping(db, env_id) if active else {},
                 "list_checks": storage.list_checks(db, env_id) if active else {},
                 "pending_cleanups": storage.pending_cleanups(db, env_id) if active else [],
                 "save_details": storage.save_details_enabled(db)}
