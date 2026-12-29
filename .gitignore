@@ -1,0 +1,46 @@
+# Local connection details and TLS material
+.env
+.env.*
+*.env
+*.env.*
+*.pem
+*.crt
+*.cer
+*.p12
+*.pfx
+*.key
+*.jks
+/fsc_web_demo/ssl_cert/
+
+# Runtime state
+/data/
+/fsc_web_demo/data/*
+!/fsc_web_demo/data/.gitkeep
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+*.pid
+
+# Local tooling, generated packages and working notes
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.DS_Store
+.idea/
+.vscode/
+.pi/
+.superpowers/
+*.zip
+*.tar.gz
+/docs/superpowers/
+/docs/*.pdf
+/docs/*_plugin.md
+/docs/external_api_reference.md
+/AGENTS.md
+/CLAUDE.md
+/TODO.md
