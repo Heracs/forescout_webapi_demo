@@ -1,8 +1,14 @@
 # fsc_web_demo/security.py
-"""密码简单混淆与敏感信息脱敏"""
+"""本地密码混淆、脱敏及出站 HTTPS"""
 import base64
+import hashlib
+import http.client
+import socket
+import ssl
+import time
+from contextlib import closing
 
-from .config import OBFUSCATION_KEY, MASK_PASSWORD
+from .config import DEX_RESPONSE_LIMIT, WEB_RESPONSE_LIMIT, OBFUSCATION_KEY, MASK_PASSWORD
 
 _KEY = (OBFUSCATION_KEY * 4).encode()  # 足够长度
 
@@ -18,8 +24,8 @@ def obfuscate(plain: str) -> str:
 
 
 def deobfuscate(encoded: str) -> str:
-    """还原混淆字符串。"""
-    b = base64.urlsafe_b64decode(encoded.encode("ascii"))
+    """还原混淆字符串；不忽略已损坏的编码字符。"""
+    b = base64.b64decode(encoded.encode("ascii"), altchars=b"-_", validate=True)
     return _xor_bytes(b).decode("utf-8")
 
 
@@ -28,15 +34,66 @@ def mask_password(pwd: str) -> str:
     return MASK_PASSWORD
 
 
-def mask_basic_auth(header: str) -> str:
-    """Basic Auth Header 脱敏：保留前12字符 + ****masked****"""
-    if len(header) <= 12:
-        return "****masked****"
-    return header[:12] + "****masked****"
+# 登录令牌、Basic 认证头和密码一律整体隐藏。
+mask_basic_auth = mask_jwt = mask_password
 
 
-def mask_jwt(token: str) -> str:
-    """JWT Token 脱敏：保留前20字符 + ***masked***"""
-    if len(token) <= 20:
-        return "***masked***"
-    return token[:20] + "***masked***"
+def _connect(server, timeout, *, manual):
+    if manual:
+        # 仅用于无凭据查看证书，或在同一连接上核对已确认的完整指纹。
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    else:
+        context = ssl.create_default_context()
+    return http.client.HTTPSConnection(server, 443, timeout=timeout, context=context)
+
+
+def _peer_fingerprint(conn):
+    cert = conn.sock.getpeercert(binary_form=True)
+    if not cert:
+        raise ssl.SSLError("服务器未提供证书")
+    return hashlib.sha256(cert).hexdigest()
+
+
+def certificate_fingerprint(server, timeout=10):
+    """仅进行 TLS 握手，不发送 HTTP 请求。"""
+    with closing(_connect(server, timeout, manual=True)) as conn:
+        conn.connect()
+        return _peer_fingerprint(conn)
+
+
+def https_request(server, method, path, headers, body, timeout, fingerprint=""):
+    """单次发送，不跟随重定向。开始发送后，即使断线也不能断言写入未发生。"""
+    started = time.monotonic()
+    result = dict(status=None, body=b"", sent=False, error="", too_large=False)
+    limit = DEX_RESPONSE_LIMIT if path.startswith("/fsapi/") else WEB_RESPONSE_LIMIT
+    try:
+        with closing(_connect(server, timeout, manual=bool(fingerprint))) as conn:
+            conn.auto_open = False
+            conn.connect()
+            if fingerprint and _peer_fingerprint(conn) != fingerprint:
+                result["error"] = "服务器证书指纹已变化，未发送凭据。请独立核对新证书。"
+            else:
+                result["sent"] = True
+                conn.request(method, path, body=body, headers=headers)
+                with closing(conn.getresponse()) as response:
+                    result["status"] = response.status
+                    expected = response.length
+                    content = response.read(limit + 1)
+                    if len(content) > limit:
+                        result.update(too_large=True, error="响应超过读取上限。", size_bytes=len(content))
+                    elif expected is not None and len(content) != expected:
+                        result["error"] = "响应传输不完整。"
+                    else:
+                        result["body"] = content
+    except ssl.SSLCertVerificationError:
+        result["error"] = "证书或主机名验证失败，未发送凭据。自签证书请先独立核对指纹。"
+    except (socket.timeout, TimeoutError):
+        result["error"] = "请求超时。"
+    except ssl.SSLError:
+        result["error"] = "TLS 连接失败，请检查服务器证书及 HTTPS 配置。"
+    except (OSError, http.client.HTTPException, ValueError):
+        result["error"] = "连接失败或响应不完整，请检查服务器及网络。"
+    result["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+    return result

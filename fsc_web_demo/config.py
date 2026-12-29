@@ -10,13 +10,23 @@ DEFAULT_PORT = 8000
 DB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 DB_PATH = os.path.join(DB_DIR, "demo.sqlite3")
 
-# HTTP 超时（秒）
-HTTP_TIMEOUT = 15
+# 各演示环境使用相同的四个专用 Property List。
+DEMO_LISTS = ("Demo-Employee", "Demo-Supplier", "Demo-IoT", "Demo-Exception")
+
+# 对外 HTTPS，时间单位为秒，长度单位为字节。
+LOGIN_TIMEOUT = 10
+QUERY_TIMEOUT = 15
+DEX_AUTH_TIMEOUT = 10
+DEX_WRITE_TIMEOUT = 20
+DEX_RESPONSE_LIMIT = 1024 * 1024
+WEB_RESPONSE_LIMIT = 8 * 1024 * 1024
+PREVIEW_LIMIT = 8192
+ERROR_LIMIT = 2048
 
 # 脱敏常量
 MASK_PASSWORD = "********"
 
-# 安全 key（用于混淆，本地固定值，不对外暴露）
+# 本地固定混淆值，不提供加密保护
 OBFUSCATION_KEY = "fsc-demo-local-key-2026"
 
 # SSL 证书路径

@@ -1,58 +1,204 @@
-import sys, os, tempfile
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+"""用展示数据验证 HTML，页面不会自行连接数据库。"""
+from pathlib import Path
+import sys
 
-from fsc_web_demo import config as cfg
-tmpdir = tempfile.mkdtemp()
-cfg.DB_DIR = tmpdir
-cfg.DB_PATH = os.path.join(tmpdir, "test.sqlite3")
-
-from fsc_web_demo.storage import init_db, set_setting
-from fsc_web_demo.template import list_options, render_setup_redirect
-from fsc_web_demo.views import page_setup
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fsc_web_demo.template import render_setup_redirect
+from fsc_web_demo.views import page_setup, page_scenario1_request, page_scenario1_admin
 
 
-def setup():
-    init_db()
-    import sqlite3
-    conn = sqlite3.connect(cfg.DB_PATH)
-    conn.execute("DELETE FROM settings")
-    conn.commit()
-    conn.close()
+def sample(**values):
+    env = dict(id=4, version=8, enabled=True, name="测试 A", description="",
+               server="a.invalid", webapi_username="", webapi_password_set=False,
+               dexapi_account="demo", dexapi_username="demo-editor", dexapi_password_set=True,
+               has_records=False, has_open=False, has_cleanup=False,
+               webapi_summary="", webapi_tested_at="", dexapi_summary="", dexapi_tested_at="")
+    env.update(values)
+    return dict(active=env, environments=[env], requests=[])
 
 
-def test_list_options_escapes_configured_names():
-    setup()
-    set_setting("demo_list_names", 'Employee,<script>alert(1)</script>,Supplier "Q"')
-    html = list_options(selected='Supplier "Q"')
-    assert "<script>" not in html
-    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
-    assert 'value="Supplier &quot;Q&quot;" selected' in html
-    print("test_list_options_escapes_configured_names PASSED")
+def test_dex_only_and_fixed_lists():
+    html = page_scenario1_request(sample())
+    assert "测试 A" in html
+    assert 'action="/api/scenario/mac-list/submit"' in html
+    assert 'name="active_id" value="4"' in html and 'name="active_version" value="8"' in html
+    assert "disabled>提交申请" not in html and "暂未开放" not in html
+    for name in ("Demo-Employee", "Demo-Supplier", "Demo-IoT", "Demo-Exception"):
+        assert f'<option value="{name}">' in html
+    assert "demo_list_names" not in page_setup(sample())
 
 
 def test_setup_page_escapes_saved_values():
-    setup()
-    set_setting("forescout_server", '"><script>alert(1)</script>')
-    set_setting("webapi_username", '" onfocus="alert(1)')
-    set_setting("dexapi_username", '<dex>')
-    set_setting("demo_list_names", 'Employee,Supplier')
-    html = page_setup()
+    data = sample(name='"><script>alert(1)</script>', webapi_username='" onfocus="alert(1)',
+                  dexapi_username='<dex>', dexapi_summary='<测试成功>', dexapi_tested_at="2026-01-01",
+                  webapi_password="never-render-this", dexapi_password="never-render-that")
+    html = page_setup(data)
     assert '"><script>alert(1)</script>' not in html
     assert '" onfocus="alert(1)' not in html
-    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
-    assert "&lt;dex&gt;" in html
-    print("test_setup_page_escapes_saved_values PASSED")
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html and "&lt;dex&gt;" in html
+    assert "&lt;测试成功&gt;" in html and "2026-01-01" in html
+    assert "never-render" not in html and html.count('type="password"') == 2
+
+
+def test_new_environment_is_blank_and_carries_context():
+    data = sample()
+    html = page_setup(data, new=True)
+    assert 'name="active_id" value="4"' in html and 'name="active_version" value="8"' in html
+    assert 'name="environment_id" value="0"' in html and 'name="version" value="0"' in html
+    assert "a.invalid" not in html and "demo-editor" not in html
+    assert 'data-action="/setup/delete"' in html and 'data-confirm="确定删除' in html
+
+
+def test_connection_tests_and_detail_setting():
+    data = sample()
+    for new in (True, False):
+        html = page_setup(data, new=new)
+        assert html.count('data-action="/api/setup/test-webapi"') == 1
+        assert html.count('data-action="/api/setup/test-dexfsapi"') == 1
+        assert 'disabled>测试' not in html and '零目标' in html
+        assert 'name="save_details" value="yes"' in html
+        assert 'name="save_details" value="yes" checked' not in html
+    data["save_details"] = True
+    assert 'name="save_details" value="yes" checked' in page_setup(data)
+
+
+def test_list_check_is_optional_and_scoped():
+    data = sample()
+    data["list_checks"] = {"Demo-Supplier": "missing", "Demo-IoT": "denied",
+                           "Demo-Employee": "available", "Demo-Exception": "review"}
+    html = page_setup(data)
+    assert 'name="check_lists" value="yes">' in html
+    assert "同时检查四个演示列表" in html and "真实增删" in html and "触发策略" in html
+    assert all(label in html for label in ("可用", "无权限", "缺失", "需核对", "供应商设备登记"))
+    new = page_setup(data, new=True)
+    assert 'name="check_lists" value="yes" disabled>' in new and "Demo-Supplier" not in new
+    request = page_scenario1_request(data)
+    assert '<option value="Demo-Supplier" disabled>' in request
+    assert "供应商设备登记" in request and "请在 Forescout" in request
+    assert "未检查" in page_scenario1_request(sample())
+    for name in ("Demo-Employee", "Demo-IoT", "Demo-Exception"):
+        assert f'<option value="{name}">' in request
+
+
+def test_cleanup_keeps_original_target_and_escapes_values():
+    data = sample(name="测试 <甲>", has_cleanup=True)
+    data["pending_cleanups"] = [dict(id=51, list_name="Demo-IoT", mac="020000000001")]
+    html = page_setup(data)
+    assert 'data-action="/api/setup/confirm-cleanup"' in html and 'data-log-id="51"' in html
+    assert "测试 &lt;甲&gt; · Demo-IoT · 020000000001" in html
+    assert "仅更新本地" in html and "/setup/delete" not in html
+    assert "020000000001" not in page_setup(data, new=True)
+
+
+def test_certificate_controls_are_scoped():
+    pin = "ab" * 32
+    data = sample(cert_fingerprint=pin)
+    new = page_setup(data, new=True)
+    assert "/certificate/inspect" in new and "SHA-256" in new
+    assert "/certificate/trust" not in new and "/certificate/clear" not in new
+    assert pin not in new and "a.invalid" not in new
+    saved = page_setup(data)
+    assert pin in saved and "/certificate/clear" in saved
+    assert "/certificate/trust" in saved and 'id="trust-cert" hidden' in saved
+    assert "/certificate/clear" not in page_setup(sample())
+
+
+def test_protected_environments():
+    for flags in (dict(has_records=True, has_open=True), dict(has_cleanup=True)):
+        html = page_setup(sample(**flags))
+        assert 'readonly' in html and '/setup/delete' not in html
+        assert 'data-confirm="仍有待' in html
+    data = sample()
+    data["environments"].append(dict(id=5, name="测试 B", version=3, enabled=False,
+                                     has_records=True, has_open=False, has_cleanup=False))
+    html = page_setup(data)
+    assert 'data-action="/setup/enable"' in html and '/setup/switch' not in html
+    data["environments"][-1]["enabled"] = True
+    assert 'data-action="/setup/switch"' in page_setup(data)
 
 
 def test_setup_redirect_is_fragment_not_full_document():
-    html = render_setup_redirect()
-    assert "<!DOCTYPE html>" not in html
-    assert "未完成初始化配置" in html
-    print("test_setup_redirect_is_fragment_not_full_document PASSED")
+    fragment = render_setup_redirect()
+    assert "<!DOCTYPE html>" not in fragment
+    assert "未完成初始化配置" in fragment
+    data = dict(active=None, environments=[], requests=[])
+    for render in (page_scenario1_request, page_scenario1_admin):
+        assert fragment in render(data)
+    assert 'name="active_id" value="0"' in page_setup(data)
+    web = sample(dexapi_password_set=False, webapi_password_set=True)
+    assert "未配置 DEX" in page_scenario1_request(web)
+
+
+def test_group_requests_by_status():
+    data = sample()
+    assert "<h3>" not in page_scenario1_admin(data)
+    for rid, status in enumerate(("unknown", "pending", "approved", "processing", "pending"), 1):
+        data["requests"].insert(0, dict(id=rid, environment_id=4, applicant=f"申请人{rid}",
+            department="研发", mac_normalized="020000000001", list_name="Demo-IoT",
+            status=status, current_action="approve", confirmation_id=9, purpose="<展示>", created_at="2026-01-01"))
+    html = page_scenario1_admin(data)
+    headings = [html.index(f"<h3>{name}</h3>") for name in ("待审批", "处理中", "需要确认", "历史记录")]
+    assert headings == sorted(headings)
+    assert html.index("申请人5") < html.index("申请人2") < headings[1]
+    assert "&lt;展示&gt;" in html
+    assert 'data-environment-id="4"' in html and 'data-environment-version="8"' in html
+    for action in ("2/approve", "2/reject", "3/revoke", "4/status", "1/confirm"):
+        assert f'data-action="/api/scenario/mac-list/{action}"' in html
+    assert " disabled>" not in html and "确认执行结果" in html
+    assert 'data-decision="present"' in html and 'data-decision="absent"' in html
+    assert "4/confirm" not in html and "1/revoke" not in html
+    assert html.count('data-preview="approve"') == 2
+    assert html.count('data-preview="revoke"') == 1
+    assert html.count("data-history") == len(data["requests"])
+    assert "预览批准" in html and "预览撤销" in html
+    assert "已放行" not in html and "已隔离" not in html
+
+
+def test_walkthrough_and_preview_controls():
+    data = sample()
+    for render in (page_setup, page_scenario1_request, page_scenario1_admin):
+        html = render(data)
+        assert "Forescout Web API Demo" in html and "v1.1.0" in html
+        assert '<body data-environment-id="4" data-environment-version="8">' in html
+        assert 'id="inspector"' in html and 'id="expand-panel"' in html
+        assert 'id="log-panel"' in html and "API 调用过程" in html
+        if render != page_setup:
+            assert "MAB" in html and "策略" in html and "预登记" in html
+    setup = page_setup(data)
+    assert "7 天" in setup and "测试历史" in setup
+    no_env = page_setup(dict(active=None, environments=[], requests=[]))
+    assert '<body data-environment-id="0" data-environment-version="0">' in no_env
+    assert "data-history" not in no_env
+    for page in (setup, no_env):
+        for service in ("webapi", "dexapi"):
+            assert page.count(f'data-preview="{service}"') == 1
+        assert "未发送" in page
+
+
+def test_manual_confirmation_keeps_original_action_and_escapes_target():
+    data = sample(name='A"><script>alert(1)</script>')
+    data["requests"] = [dict(id=12, environment_id=4, applicant="张三", department="研发",
+        mac_normalized="020000000001", list_name="Demo-IoT", status="unknown",
+        current_action="revoke", confirmation_id=15, purpose="<展示>", created_at="2026-01-01")]
+    html = page_scenario1_admin(data)
+    assert 'data-current-action="revoke"' in html
+    assert 'data-confirmation-id="15"' in html
+    assert "12/confirm" in html and "12/revoke" not in html
+    assert "<script>alert(1)" not in html and "&lt;展示&gt;" in html
+    assert "无法确认" in html and "仅更新本地" in html
+
+
+def test_pages_use_local_assets():
+    for render in (page_setup, page_scenario1_request, page_scenario1_admin):
+        html = render(sample())
+        assert 'href="/static/app.css"' in html
+        assert 'src="/static/app.js"' in html
+        assert "<style>" not in html and "<script>" not in html
+        assert "onclick=" not in html and "onsubmit=" not in html
 
 
 if __name__ == "__main__":
-    test_list_options_escapes_configured_names()
-    test_setup_page_escapes_saved_values()
-    test_setup_redirect_is_fragment_not_full_document()
-    print("All template tests PASSED")
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print(name, "PASSED")

@@ -1,234 +1,337 @@
-# fsc_web_demo/views.py
-"""HTML 页面渲染 — 左右分栏布局"""
-from __future__ import annotations
+"""从当前页面的环境快照生成 HTML，不读取数据库或凭据。"""
+import json
 
+from .config import DEMO_LISTS
 from .template import (
-    render_split_page, render_scenario_desc,
-    render_sub_tabs, status_label, list_options,
-    render_log_placeholder, render_setup_redirect, h
-)
-from .storage import (
-    get_all_settings, is_configured, get_all_requests
+    LIST_SCENES, LIST_STATUS, h, list_options, render_log_placeholder, render_setup_redirect,
+    render_split_page, render_sub_tabs, status_label,
 )
 
 
-# ─── 系统初始化 ──────────────────────────────────────
-
-def page_setup(msg: str = "") -> str:
-    settings = get_all_settings()
-    server = settings.get("forescout_server", "")
-    wu = settings.get("webapi_username", "")
-    du = settings.get("dexapi_username", "")
-    lst = settings.get("demo_list_names", "Employee,Supplier")
-    msg_html = f'<div class="warning-box">{h(msg)}</div>' if msg else ""
-
-    left = f"""{msg_html}
-    <div class="card">
-      <h2>Forescout 连接配置</h2>
-      <form id="setup-form">
-        <div class="form-group">
-          <label>Forescout 服务器地址</label>
-          <input name="server" value="{h(server)}" placeholder="192.0.2.10" required>
-        </div>
-        <div class="form-group">
-          <label>Web API 用户名</label>
-          <input name="webapi_username" value="{h(wu)}" required>
-        </div>
-        <div class="form-group">
-          <label>Web API 密码</label>
-          <input name="webapi_password" type="password" placeholder="已配置则无需重复输入">
-        </div>
-        <div class="form-group">
-          <label>DEX FSAPI 用户名</label>
-          <input name="dexapi_username" value="{h(du)}" required>
-        </div>
-        <div class="form-group">
-          <label>DEX FSAPI 密码</label>
-          <input name="dexapi_password" type="password" placeholder="已配置则无需重复输入">
-        </div>
-        <div class="form-group">
-          <label>Demo 可用 List（逗号分隔）</label>
-          <input name="demo_list_names" value="{h(lst)}" required>
-        </div>
-        <div style="display:flex;gap:8px;margin-top:14px;">
-          <button type="button" class="btn btn-primary" onclick="saveSetup()">保存配置</button>
-          <button type="button" class="btn btn-success" onclick="testSetup('test-webapi')">测试 Web API</button>
-          <button type="button" class="btn btn-success" onclick="testSetup('test-dexfsapi')">测试 DEX</button>
-        </div>
-      </form>
-      <div id="save-result" style="margin-top:10px;"></div>
-    </div>
-    <script>
-    async function testSetup(action) {{
-      const form = document.getElementById('setup-form');
-      await submitForm(form, '/api/setup/' + action, 'log-panel');
-    }}
-    async function saveSetup() {{
-      const form = document.getElementById('setup-form');
-      const resultDiv = document.getElementById('save-result');
-      const fd = new FormData(form);
-      try {{
-        const resp = await fetch('/setup/save', {{ method: 'POST', body: fd }});
-        resultDiv.innerHTML = '<div style="color:#2e7d32;margin-top:8px;">配置已保存。</div>';
-      }} catch(e) {{
-        resultDiv.innerHTML = '<div style="color:#b71c1c;margin-top:8px;">保存失败: ' + e.message + '</div>';
-      }}
-    }}
-    </script>"""
-
-    return render_split_page(
-        "系统初始化", left, render_log_placeholder(),
-        active_nav="setup"
-    )
+def _context(active, target):
+    active, target = active or {}, target or {}
+    return f"""
+      <input type="hidden" name="active_id" value="{h(active.get('id', 0))}">
+      <input type="hidden" name="active_version" value="{h(active.get('version', 0))}">
+      <input type="hidden" name="environment_id" value="{h(target.get('id', 0))}">
+      <input type="hidden" name="version" value="{h(target.get('version', 0))}">"""
 
 
-# ─── 场景一：MAC List — 用户申请 ─────────────────────
-
-_SCENARIO1_DESC = render_scenario_desc(
-    "场景一：终端 MAC 加入 Forescout Property List — 用户提交 MAC 地址，MAC 自动规范化，"
-    "管理员审批后通过 FSAPI 将 MAC 写入目标列表。展现 Web API（JWT + REST）与 DEX FSAPI"
-    "（Basic Auth + XML）双通道协同。"
-)
-
-
-def page_scenario1_request() -> str:
-    if not is_configured():
-        return render_split_page("MAC List 申请 — 未配置",
-            render_setup_redirect(), "", active_nav="mac-list")
-
-    left = f"""<div class="card">
-      <h2>终端 MAC 加入 Forescout List — 申请</h2>
-      <form id="request-form">
-        <div class="form-group">
-          <label>申请人姓名</label>
-          <input name="applicant" required placeholder="张三">
-        </div>
-        <div class="form-group">
-          <label>申请人部门</label>
-          <input name="department" required placeholder="IT">
-        </div>
-        <div class="form-group">
-          <label>终端 MAC 地址</label>
-          <input name="mac" required placeholder="020000abcdef 或 02:00:00:ab:cd:ef">
-          <div class="field-hint">支持格式：无分隔符、冒号、短横线、点号。自动转为小写无分隔符。</div>
-        </div>
-        <div class="form-group">
-          <label>目标 List</label>
-          <select name="list_name" required>
-            <option value="">— 请选择 —</option>
-            {list_options()}
-          </select>
-        </div>
-        <div class="form-group">
-          <label>用途（可不填）</label>
-          <input name="purpose" placeholder="Demo测试">
-        </div>
-        <div style="display:flex;gap:8px;margin-top:14px;">
-          <button type="button" class="btn btn-primary" onclick="doSubmit()">提交申请</button>
-          <button type="button" class="btn btn-gray" onclick="document.getElementById('request-form').reset()">清空</button>
-        </div>
-      </form>
-      <div id="result-area" style="display:none;margin-top:14px;"></div>
-    </div>
-    <script>
-    async function doSubmit() {{
-      const form = document.getElementById('request-form');
-      const data = await submitForm(form, '/api/scenario/mac-list/submit', 'log-panel');
-      if (data && data.success && data.data) {{
-        const div = document.getElementById('result-area');
-        div.style.display = 'block';
-        div.innerHTML = '<div style="padding:12px;border:1px solid #a5d6a7;background:#e8f5e9;border-radius:8px;">'
-          + '申请已提交。编号：<strong>' + data.data.rid + '</strong>，状态：' + '{status_label("pending")}'
-          + '<br><small style="color:#666;">请切换到 <a href="/admin/mac-list/requests">管理审批</a> 查看。</small></div>';
-      }}
-    }}
-    </script>"""
-
-    sub_tabs = render_sub_tabs([
-        ("用户申请", "", True),
-        ("管理审批", "/admin/mac-list/requests", False),
-    ])
-    return render_split_page(
-        "MAC List 申请", left, render_log_placeholder(),
-        scenario_desc=_SCENARIO1_DESC, sub_tabs=sub_tabs,
-        active_nav="mac-list"
-    )
-
-
-# ─── 场景一：MAC List — 管理审批 ─────────────────────
-
-def page_scenario1_admin() -> str:
-    if not is_configured():
-        return render_split_page("管理审批 — 未配置",
-            render_setup_redirect(), "", active_nav="mac-list")
-
-    all_reqs = get_all_requests()
-    pending = [r for r in all_reqs if r["status"] == "pending"]
-    history = [r for r in all_reqs if r["status"] != "pending"]
-
-    left = '<div class="card"><h2>管理审批 — MAC List</h2>'
-
-    if not pending and not history:
-        left += "<p>暂无申请记录。</p>"
+def _environment_row(active, env):
+    current = active and active["id"] == env["id"]
+    state = "当前" if current else ("可用" if env["enabled"] else "已停用")
+    if env["has_cleanup"]:
+        state += " · 待清理"
+    name = h(env["name"])
+    buttons = []
+    if env["enabled"]:
+        if not current:
+            buttons.append('<button type="button" class="btn btn-primary" data-action="/setup/switch">切换</button>')
+        warn = "仍有待处理或未撤销的申请。" if env["has_open"] else ""
+        if env["has_cleanup"]:
+            warn += "仍有待核对的清理记录。"
+        buttons.append(f'<button type="button" class="btn btn-gray" data-action="/setup/disable" '
+                       f'data-confirm="{warn}确定停用「{name}」吗？">停用</button>')
     else:
-        if pending:
-            left += "<h3>待审批</h3><table><tr><th>ID</th><th>申请人</th><th>部门</th><th>MAC</th><th>List</th><th>用途</th><th>操作</th></tr>"
-            for r in pending:
-                left += (
-                    f'<tr><td>{h(r["id"])}</td><td>{h(r["applicant"])}</td><td>{h(r["department"])}</td>'
-                    f'<td style="font-family:monospace;">{h(r["mac_normalized"])}</td><td>{h(r["list_name"])}</td>'
-                    f'<td>{h(r["purpose"] or "—")}</td>'
-                    f'<td style="white-space:nowrap;">'
-                    f'<button class="btn btn-success" style="padding:4px 10px;font-size:12px;" '
-                    f'onclick="doAction(\'/api/scenario/mac-list/{r["id"]}/approve\')">批准</button> '
-                    f'<button class="btn btn-danger" style="padding:4px 10px;font-size:12px;" '
-                    f'onclick="doAction(\'/api/scenario/mac-list/{r["id"]}/reject\')">拒绝</button>'
-                    f'</td></tr>'
-                )
-            left += "</table>"
+        buttons.append('<button type="button" class="btn btn-primary" data-action="/setup/enable">启用</button>')
+    if not env["has_records"] and not env["has_cleanup"]:
+        buttons.append(f'<button type="button" class="btn btn-danger" data-action="/setup/delete" '
+                       f'data-confirm="确定删除环境「{name}」及其本地配置吗？此操作无法撤销。">删除</button>')
+    return f"""<tr{" id='active-environment'" if current else ""}><td>{name}</td><td>{state}</td><td class="row-actions">
+        <form method="post">{_context(active, env)}{" ".join(buttons)}</form>
+      </td></tr>"""
 
-        if history:
-            left += "<h3 style='margin-top:20px;'>历史</h3><table><tr><th>ID</th><th>申请人</th><th>MAC</th><th>List</th><th>状态</th><th>时间</th><th>操作</th></tr>"
-            for r in history:
-                action = ""
-                if r["status"] == "approved":
-                    action = (
-                        f'<button class="btn btn-danger" style="padding:4px 10px;font-size:12px;" '
-                        f'onclick="doAction(\'/api/scenario/mac-list/{r["id"]}/revoke\')">撤销</button>'
-                    )
-                left += (
-                    f'<tr><td>{h(r["id"])}</td><td>{h(r["applicant"])}</td>'
-                    f'<td style="font-family:monospace;">{h(r["mac_normalized"])}</td><td>{h(r["list_name"])}</td>'
-                    f'<td>{status_label(r["status"])}</td><td>{h(r["updated_at"])}</td>'
-                    f'<td>{action}</td></tr>'
-                )
-            left += "</table>"
 
-    left += '</div>'
-    left += '''
-    <script>
-    async function doAction(url) {
-      await submitAction(url, 'log-panel');
-    }
-    </script>'''
+def _environments(data):
+    rows = "".join(_environment_row(data["active"], env) for env in data["environments"])
+    if not rows:
+        return ""
+    return f"""<details class="card environments"{'' if data['active'] else ' open'}>
+      <summary>环境管理 · {len(data['environments'])} 个环境</summary>
+      <table><tr><th>环境</th><th>状态</th><th>操作</th></tr>{rows}</table>
+      <p class="field-hint">切换后可编辑该环境。有业务或待清理记录时，只能停用，不能删除。</p>
+    </details>"""
 
-    sub_tabs = render_sub_tabs([
-        ("用户申请", "/demo/mac-list/request", False),
-        ("管理审批", "", True),
+
+def _accounts(env):
+    fields = []
+    for key, label in (("webapi", "Web API"), ("dexapi", "DEX")):
+        configured = env.get(key + "_password_set")
+        summary = env.get(key + "_summary") or "未测试"
+        tested = env.get(key + "_tested_at", "")
+        status = f"已配置 · {h(summary)} {h(tested)}" if configured else "未配置"
+        account = ""
+        if key == "dexapi":
+            account = f"""<div class="form-group">
+              <label for="dexapi_account">DEX Account Name</label>
+              <input id="dexapi_account" name="dexapi_account" value="{h(env.get('dexapi_account'))}">
+            </div>"""
+        role = "查询终端字段" if key == "webapi" else "管理准入列表"
+        fields.append(f"""
+          <div class="service-title">
+            <h3>{label} <span>{role}</span></h3>
+            <button type="button" data-preview="{key}">预览 {label} {"请求" if key == "webapi" else "零目标请求"}</button>
+          </div>
+          <small class="service-state" id="{key}-summary">{status}</small>
+          <div class="field-grid">
+            {account}
+            <div class="form-group">
+              <label for="{key}_username">{label} 用户名</label>
+              <input id="{key}_username" name="{key}_username" value="{h(env.get(key + '_username'))}">
+            </div>
+            <div class="form-group">
+              <label for="{key}_password">{label} 密码</label>
+              <input id="{key}_password" name="{key}_password" type="password" autocomplete="new-password"
+                     placeholder="{'留空沿用已存密码' if configured else '尚未设置'}">
+            </div>
+          </div>""")
+    return "".join(fields)
+
+
+def _certificate(env):
+    pin = env.get("cert_fingerprint")
+    current = ""
+    trust = ""
+    if pin:
+        current = f"""<div id="saved-cert">已固定的 SHA-256 指纹<code>{h(pin)}</code>
+          <button type="button" class="btn btn-gray" data-action="/api/setup/certificate/clear"
+                  data-confirm="恢复系统证书验证并清除两项测试摘要？未保存的修改将丢失。">恢复系统验证</button></div>"""
+    if env:
+        trust = """<button type="button" id="trust-cert" hidden class="btn btn-primary"
+                   data-action="/api/setup/certificate/trust"
+                   data-confirm="已通过独立可信渠道核对完整指纹，确认固定该证书？这会清除两项测试摘要，未保存的修改将丢失。">已核对，固定证书</button>"""
+    return f"""<details class="certificate" data-server="{h(env.get('server'))}">
+      <summary>HTTPS 证书 · {"已固定证书" if pin else "默认系统验证"}</summary>
+      <p class="field-hint">默认验证证书链和主机名。使用自签证书时，请先获取 SHA-256 指纹并通过独立可信渠道核对。</p>
+      {current}
+      <button type="button" class="btn btn-gray" data-action="/api/setup/certificate/inspect">获取指纹（不发送凭据）</button>
+      <code id="inspected-cert" aria-live="polite"></code>
+      {trust}
+    </details>"""
+
+
+def _list_checks(env, data):
+    enabled = env.get("dexapi_password_set")
+    option = f"""<label class="detail-setting">
+        <input type="checkbox" name="check_lists" value="yes"{"" if enabled else " disabled"}>
+        同时检查四个演示列表（可选）</label>
+      <p class="field-hint">默认只做零目标认证，无需列表或自定义属性。选测需先保存 DEX 配置，
+        认证通过后会在专用列表中真实增删临时 MAC，可能触发策略。</p>"""
+    if not env:
+        return option
+    checks = data.get("list_checks", {})
+    rows = []
+    for name in DEMO_LISTS:
+        status = checks.get(name, "unchecked")
+        rows.append(f"""<div id="check-{name}" data-status="{h(status)}">
+            {name} · <strong>{LIST_STATUS.get(status, "未检查")}</strong>
+            <small>影响{LIST_SCENES[name]}，请在 Forescout 创建该列表后重新检查。</small>
+          </div>""")
+    pending = []
+    for item in data.get("pending_cleanups", []):
+        target = f'{h(env["name"])} · {h(item["list_name"])} · {h(item["mac"])}'
+        pending.append(f"""<div><code>{target}</code>
+            <button type="button" class="btn btn-gray" data-action="/api/setup/confirm-cleanup"
+                    data-log-id="{h(item['id'])}">已核对清理</button></div>""")
+    return option + f"""
+      <div id="list-checks" data-labels="{h(json.dumps(LIST_STATUS, ensure_ascii=False))}" aria-live="polite">
+        <b>已保存环境的最近检查结果</b>{"".join(rows)}
+      </div>
+      <div id="pending-cleanups" class="warning-box" data-environment="{h(env["name"])}"{"" if pending else " hidden"}>
+        <strong>临时 MAC 待核对</strong>
+        <p>请在原环境核对以下列表。确认临时值已不存在后再标记，仅更新本地记录。</p>
+        {"".join(pending)}
+      </div>"""
+
+
+def page_setup(data, new=False):
+    active = data["active"]
+    env = {} if new else active or {}
+    locked = env.get("has_records") or env.get("has_cleanup")
+    lock_hint = '<p class="field-hint">已有业务或待清理记录。更换服务器请新建环境。</p>' if locked else ""
+    cancel = '<a class="btn btn-gray" href="/setup">返回当前环境</a>' if new and active else ""
+    create = '<a href="/setup?new=1">新建环境</a>' if env else ""
+    left = f"""{_environments(data)}<div class="card">
+      <div class="setup-title"><h2>{"编辑当前环境" if env else "新建环境"}</h2>{create}</div>
+      <div id="save-result" class="form-result" role="status"></div>
+      <form id="setup-form" method="post" action="/setup/save" autocomplete="off">
+        {_context(active, env)}
+        <div class="field-grid">
+          <div class="form-group">
+            <label for="name">环境名称</label>
+            <input id="name" name="name" value="{h(env.get('name'))}" required>
+          </div>
+          <div class="form-group">
+            <label for="description">说明（可选）</label>
+            <input id="description" name="description" value="{h(env.get('description'))}">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="server">Forescout 服务器地址</label>
+          <input id="server" name="server" value="{h(env.get('server'))}" placeholder="192.0.2.10 或域名"
+                 required {"readonly" if locked else ""}>
+          {lock_hint}
+        </div>
+        {_certificate(env)}
+        {_accounts(env)}
+        <p class="field-hint">两套 API 可单独配置。更换服务器或账号时，请重填相应密码。密码仅在本机可逆混淆保存，未加密。</p>
+        <label class="detail-setting"><input type="checkbox" name="save_details" value="yes"{' checked' if data.get('save_details') else ''}>
+          保存脱敏调用详情 7 天（所有环境，保存配置后生效）</label>
+        {_list_checks(env, data)}
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">{"保存配置" if env else "保存并启用"}</button>
+          {cancel}
+          <button type="button" class="btn btn-success" data-service="webapi" data-action="/api/setup/test-webapi">测试 Web API</button>
+          <button type="button" class="btn btn-success" data-service="dexapi" data-action="/api/setup/test-dexfsapi">测试 DEX</button>
+        </div>
+        <p class="field-hint">保存只更新本机配置。测试不会保存表单。Web API 验证登录和字段读取权限。</p>
+      </form>
+    </div>"""
+    guide = render_log_placeholder("先预览请求，再测试连接",
+        "预览标记为“未发送”。测试 Web API 可查看字段清单，测试 DEX 默认只验证零目标认证。")
+    return render_split_page(active, "系统初始化", left, guide, active_nav="setup")
+
+
+_SCENARIO1_DESC = """<header class="scenario-desc">
+    <div><h1>MAB 白名单预登记</h1>
+    <p>设备首次接入前即可登记 MAC，批准后由 DEX 写入列表。实际准入取决于现场策略。</p></div>
+    <ol><li>提交申请</li><li>审批写入</li><li>核对策略</li></ol>
+  </header>"""
+
+
+def _mac_page(active, title, body, admin=False):
+    tabs = render_sub_tabs([
+        ("用户申请", "/demo/mac-list/request", not admin),
+        ("管理审批", "/admin/mac-list/requests", admin),
     ])
-    return render_split_page(
-        "管理审批", left, render_log_placeholder(),
-        scenario_desc=_SCENARIO1_DESC, sub_tabs=sub_tabs,
-        active_nav="mac-list"
-    )
+    if not active or not active.get("dexapi_password_set"):
+        guide = render_log_placeholder("先配置 DEX", "演示 MAC 准入登记只需 DEX 账号，无需 Web API 账号。")
+    elif admin:
+        guide = render_log_placeholder("选择申请，预览列表变更",
+            "预览不会发送请求。批准或撤销后，可在这里核对目标列表、XML 报文与 Forescout 回执。")
+    else:
+        guide = render_log_placeholder("设备无需提前上线",
+            "提交申请只保存本地记录。进入“管理审批”，即可预览 DEX 将发送的 XML 请求。")
+    return render_split_page(active, title, body, guide,
+                             scenario_desc=_SCENARIO1_DESC, sub_tabs=tabs, active_nav="mac-list")
 
 
-# ─── 占位场景页 ──────────────────────────────────────
+def page_scenario1_request(data):
+    active = data["active"]
+    if not active:
+        return _mac_page(None, "MAC List 申请", render_setup_redirect())
+    if not active["dexapi_password_set"]:
+        return _mac_page(active, "MAC List 申请", '<div class="warning-box">当前环境未配置 DEX，'
+                         '<a href="/setup">前往初始化配置</a></div>')
+    checks = data.get("list_checks", {})
+    hints = "".join(f'<p class="status-unknown">{name} 缺失，影响{LIST_SCENES[name]}。'
+                    '请在 Forescout 创建该列表后重新检查。</p>'
+                    for name in DEMO_LISTS if checks.get(name) == "missing")
+    left = f"""<div class="card">
+      <h2>登记终端 MAC</h2>
+      <form id="request-form" method="post" action="/api/scenario/mac-list/submit">
+        {_context(active, active)}
+        <div class="field-grid">
+          <div class="form-group">
+            <label for="applicant">申请人姓名</label>
+            <input id="applicant" name="applicant" required pattern=".*\\S.*" title="请输入姓名" placeholder="张三">
+          </div>
+          <div class="form-group">
+            <label for="department">申请人部门</label>
+            <input id="department" name="department" required pattern=".*\\S.*" title="请输入部门" placeholder="IT">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="mac">终端 MAC 地址</label>
+          <input id="mac" name="mac" required placeholder="020000abcdef 或 02:00:00:ab:cd:ef">
+          <div class="field-hint">请仅使用受控测试设备的单播 MAC，支持连续、冒号、短横线和点分写法。</div>
+        </div>
+        <div class="form-group">
+          <label for="list_name">目标列表</label>
+          <select id="list_name" name="list_name" required>
+            <option value="">— 请选择 —</option>
+            {list_options(checks)}
+          </select>
+          <div class="field-hint">{hints}未检查的列表仍可申请，请先确认专用列表已建好。
+            <a href="/setup">前往初始化检查</a></div>
+        </div>
+        <div class="form-group">
+          <label for="purpose">用途（可不填）</label>
+          <input id="purpose" name="purpose" placeholder="Demo测试">
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">提交申请</button>
+          <button type="reset" class="btn btn-gray">清空</button>
+        </div>
+      </form>
+      <div id="result-area" class="form-result" role="status"></div>
+    </div>"""
+    return _mac_page(active, "MAC List 申请", left)
 
-def page_placeholder(title: str, description: str, active_nav: str) -> str:
-    left = f"""<div class="card placeholder-page" style="align-items:flex-start;min-height:300px;">
+
+_GROUPS = {"pending": "待审批", "processing": "处理中", "unknown": "需要确认", "history": "历史记录"}
+
+
+def _request_row(row):
+    rid = h(row["id"])
+    status = row["status"]
+    url = f"/api/scenario/mac-list/{rid}"
+    current = row["current_action"] if status in ("processing", "unknown") else ""
+    operation = {"approve": "批准", "revoke": "撤销"}.get(current, "")
+    actions = ""
+    if status == "pending":
+        actions = ('<button type="button" data-preview="approve">预览批准</button> '
+                   f'<button class="btn btn-success" data-action="{url}/approve">批准</button> '
+                   f'<button class="btn btn-danger" data-action="{url}/reject">拒绝</button>')
+    elif status == "approved":
+        actions = ('<button type="button" data-preview="revoke">预览撤销</button> '
+                   f'<button class="btn btn-danger" data-action="{url}/revoke">撤销</button>')
+    elif status == "processing":
+        actions = f'<button class="btn btn-gray" data-action="{url}/status">查询进度</button>'
+    elif status == "unknown" and operation:
+        actions = f"""<details data-confirmation-id="{h(row['confirmation_id'])}"><summary>确认执行结果</summary>
+          <small>请先在 Forescout 核对。仅更新本地记录，无法确认时请保留未知。</small>
+          <button class="btn btn-primary" data-action="{url}/confirm" data-decision="present">列表中存在</button>
+          <button class="btn btn-gray" data-action="{url}/confirm" data-decision="absent">列表中不存在</button>
+        </details>"""
+    return f"""<tr data-rid="{rid}" data-created="{h(row['created_at'])}" data-status="{h(status)}"
+        data-current-action="{h(current)}" data-list="{h(row['list_name'])}" data-mac="{h(row['mac_normalized'])}">
+      <td class="request-title"><span class="mac">{h(row["mac_normalized"])}</span>
+          <strong>{h(row["list_name"])}</strong> {status_label(status)} {operation}</td>
+      <td class="request-detail">#{rid} · {h(row["applicant"])} · {h(row["department"])} · {h(row["purpose"] or "—")}
+        <time>{h(row["created_at"])}</time></td>
+      <td><button type="button" data-history>调用记录</button></td>
+      <td class="row-actions">{actions}</td></tr>"""
+
+
+def page_scenario1_admin(data):
+    active = data["active"]
+    if not active:
+        return _mac_page(None, "管理审批", render_setup_redirect(), admin=True)
+    groups = {key: [] for key in _GROUPS}
+    # 存储层已按创建时间和 ID 倒序读取，分组时保留顺序。
+    for row in data["requests"]:
+        groups.get(row["status"], groups["history"]).append(_request_row(row))
+    left = f"""<div class="card" id="approvals" data-environment-id="{h(active['id'])}"
+        data-environment-version="{h(active['version'])}" data-environment-name="{h(active['name'])}">
+        <h2>管理审批</h2>
+        <p class="field-hint">添加成功不代表首次添加。撤销会从 Forescout 列表删除该 MAC，请先确认归属。</p>
+        <div class="form-result" role="status"></div>"""
+    if not data["requests"]:
+        left += '<p class="empty-requests">暂无申请记录。<a href="/demo/mac-list/request">登记第一台设备</a></p>'
+    else:
+        for key, rows in groups.items():
+            hidden = "" if rows else " hidden"
+            left += (f'<section data-group="{key}"{hidden}><h3>{_GROUPS[key]}</h3>'
+                     f'<table class="requests" aria-label="{_GROUPS[key]}">'
+                     f'<tbody>{"".join(rows)}</tbody></table></section>')
+    return _mac_page(active, "管理审批", left + "</div>", admin=True)
+
+
+def page_placeholder(data, title, description, active_nav):
+    left = f"""<div class="card placeholder-page">
       <h3>{h(title)}</h3>
       <p>{h(description)}</p>
-      <p style="margin-top:12px;color:#999;">即将推出...</p>
+      <p>即将推出...</p>
     </div>"""
-    return render_split_page(title, left, render_log_placeholder(), active_nav=active_nav)
+    return render_split_page(data["active"], title, left, render_log_placeholder(), active_nav=active_nav)
