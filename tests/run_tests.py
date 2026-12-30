@@ -2,6 +2,7 @@
 import argparse
 from functools import wraps
 import importlib
+import json
 import os
 import re
 from pathlib import Path
@@ -13,7 +14,7 @@ import unittest
 
 
 MODULES = ("test_mac", "test_security", "test_server", "test_storage",
-           "test_template", "test_forescout", "test_hosts", "test_events")
+           "test_template", "test_forescout", "test_hosts", "test_events", "test_host_query")
 _blocked = []
 
 
@@ -62,6 +63,39 @@ def run_offline():
     return 0 if result.wasSuccessful() else 1
 
 
+def _live_host_query(credentials, pin, mac):
+    """按 MAC 查询，再用同一终端返回的 IPv4 复核。只打印统计数字。"""
+    from fsc_web_demo import forescout, host_query
+    from fsc_web_demo.mac import normalize_mac
+
+    address = mac
+    for kind in ("mac", "ip"):
+        result = host_query.webapi_host_detail(*credentials, kind, address, pin)
+        if not result["success"]:
+            print("FAIL Host Query", kind)
+            return False
+        call = result["api_calls"][-1]
+        try:
+            host = json.loads(call["response"])["host"]
+            fields = host["fields"]
+            count = call["field_count"]
+            if (call["path"] != f"/api/hosts/{kind}/{address}"
+                    or normalize_mac(host["mac"]) != mac
+                    or not isinstance(fields, dict) or len(fields) != count
+                    or json.loads(call["copy_response"]) != dict(path=f"/api/hosts/{kind}/***", field_count=count)):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            print("FAIL Host Query", kind, "身份、属性结构或复制摘要不匹配。")
+            return False
+        print("PASS Host Query", kind, count, "项属性", call["size_bytes"], "B")
+        if kind == "mac":
+            address = host.get("ip")
+            if not forescout.valid_host_ip(address):
+                print("SKIP Host Query ip，未返回可用的 IPv4 地址。")
+                break
+    return True
+
+
 def run_live(path):
     """只读本地测试文件。禁止打印配置值、响应正文、异常详情或设备标识。"""
     from fsc_web_demo import actions, forescout
@@ -106,13 +140,12 @@ def run_live(path):
             except ValueError:
                 print("FAIL FORESCOUT_TEST_MAC 格式无效，已跳过查询。")
                 failed, mac = True, ""
-        web = forescout.test_webapi(server, env["WEBAPI_USERNAME"], env["WEBAPI_PASSWORD"], pin, mac=mac)
+        credentials = server, env["WEBAPI_USERNAME"], env["WEBAPI_PASSWORD"]
+        web = forescout.test_webapi(*credentials, pin)
         print("PASS" if web["success"] else "FAIL", "Web API", web["message"])
         failed |= not web["success"]
         if mac and web["success"]:
-            matched = web["data"]["lookup"]["success"]
-            print("PASS" if matched else "FAIL", "终端查询")
-            failed |= not matched
+            failed |= not _live_host_query(credentials, pin, mac)
         elif mac:
             print("SKIP 终端查询，Web API 必测步骤未通过。")
     else:
@@ -137,7 +170,7 @@ def run_live(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--live", action="store_true", help="使用独立配置验证 Web API 和 DEX 零目标认证")
+    parser.add_argument("--live", action="store_true", help="使用独立配置验证 Web API、终端查询和 DEX 零目标认证")
     if parser.parse_args().live:
         root = Path(__file__).resolve().parents[1]
         sys.path.insert(0, str(root))

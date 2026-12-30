@@ -26,14 +26,20 @@ def test_auth_secrets_have_no_visible_prefix():
         assert mask_basic_auth(value) == mask_jwt(value) == mask_password(value) == "********"
 
 
-def test_certificate_inspection_only_handshakes():
-    with patch("http.client.HTTPSConnection") as https:
+def test_demo_self_signed_certificate_first_use_and_rotation():
+    error = ssl.SSLCertVerificationError("self signed")
+    error.verify_code = 18
+    with patch.dict(security._demo_peers, clear=True), patch("http.client.HTTPSConnection") as https:
         conn = https.return_value
-        conn.sock.getpeercert.return_value = b"sample"
-        assert security.certificate_fingerprint("demo.invalid") == hashlib.sha256(b"sample").hexdigest()
-        conn.connect.assert_called_once()
-        conn.request.assert_not_called()
-        conn.close.assert_called_once()
+        conn.connect.side_effect = [error, None, None, None]
+        conn.sock.getpeercert.side_effect = [b"demo", b"demo", b"changed"]
+        response = conn.getresponse.return_value
+        response.status, response.length, response.read.return_value = 200, 0, b""
+        args = ("demo.invalid", "POST", "/api/login", {}, b"sample", 10)
+        assert security.https_request(*args)["sent"]
+        assert security.https_request(*args)["sent"]
+        assert not security.https_request(*args)["sent"]
+        assert conn.request.call_count == 2 and conn.close.call_count == 4
 
 
 def test_tls_verification_precedes_request():
@@ -49,7 +55,7 @@ def test_tls_verification_precedes_request():
         conn.sock.getpeercert.return_value = b"other"
         result = security.https_request("demo.invalid", "POST", "/api/login", {}, b"sample", 10,
                                         hashlib.sha256(b"pinned").hexdigest())
-        assert not result["sent"] and "指纹" in result["error"]
+        assert not result["sent"] and "证书" in result["error"]
         conn.request.assert_not_called()
         assert conn.close.call_count == 2
 

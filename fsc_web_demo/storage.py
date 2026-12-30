@@ -79,7 +79,7 @@ def instance_lock():
 def _check_schema(path):
     # 只读检查主文件，不触发 WAL 回放或创建共享内存。新库在启用 WAL 前建表。
     uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
-    error = "数据库结构不兼容，请在新目录启动，或停服并核对未撤销记录后手动处理旧库及关联文件。"
+    error = "数据库结构不兼容，请在新目录启动，或停服并核对未删除登记后手动处理旧库及关联文件。"
     try:
         with closing(sqlite3.connect(uri, uri=True)) as db:
             rows = db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'")
@@ -111,6 +111,11 @@ def init_db():
                     db.execute(statement)
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise RuntimeError("无法开启 SQLite WAL 模式，请检查数据目录。")
+        if not new:
+            # 兼容旧库的详情保留期限。新调用不再写详情，业务记录和摘要不变。
+            with db:
+                db.execute("""UPDATE api_logs SET details=NULL WHERE details IS NOT NULL
+                              AND datetime(created_at,'utc') <= datetime('now','-7 days')""")
 
 
 def _get_conn():
@@ -144,14 +149,6 @@ def set_active(db, env_id):
     db.execute("INSERT OR REPLACE INTO settings VALUES ('active_environment_id', ?)", (env_id,))
 
 
-def save_details_enabled(db):
-    return db.execute("SELECT 1 FROM settings WHERE key='save_details' AND value='yes'").fetchone() is not None
-
-
-def set_save_details(db, enabled):
-    db.execute("INSERT OR REPLACE INTO settings VALUES ('save_details', ?)", ("yes" if enabled else "no",))
-
-
 def event_mapping(db, env_id):
     row = db.execute("SELECT value FROM settings WHERE key=?", (f"event_mapping:{env_id}",)).fetchone()
     if row:
@@ -172,8 +169,8 @@ def set_event_mapping(db, env_id, mapping):
         db.execute("DELETE FROM settings WHERE key=?", (key,))
 
 
-def record_test(db, env_id, version, service, summary, outcome, details):
-    """在同一短事务更新该版本的摘要和调用日志。"""
+def record_test(db, env_id, version, service, summary):
+    """只更新最近一次连接测试摘要。"""
     if service not in ("webapi", "dexapi"):
         raise ValueError("未知接口")
     now = db.execute("SELECT datetime('now','localtime')").fetchone()[0]
@@ -184,10 +181,6 @@ def record_test(db, env_id, version, service, summary, outcome, details):
     """, (summary, now, env_id, version))
     if not updated.rowcount:
         return None
-    db.execute("""
-        INSERT INTO api_logs (environment_id, action, result, summary, details, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (env_id, "test_" + service, outcome, summary, details, now))
     return now
 
 
@@ -210,11 +203,11 @@ def save_environment(db, values):
 
 
 def list_environments(db):
-    rows = db.execute(f"""
+    rows = db.execute("""
         SELECT id, name, enabled, version,
             EXISTS(SELECT 1 FROM requests WHERE environment_id=e.id) AS has_records,
             EXISTS(SELECT 1 FROM requests WHERE environment_id=e.id
-                   AND status IN {_ACTIVE_STATES}) AS has_open,
+                   AND status IN ('processing','approved','unknown')) AS has_open,
             EXISTS(SELECT 1 FROM api_logs WHERE environment_id=e.id
                    AND cleanup_pending=1) AS has_cleanup
         FROM environments e ORDER BY id
@@ -232,46 +225,21 @@ def delete_environment(db, env_id):
 
 
 def begin_list_check(db, env_id, name, mac):
-    """先提交此记录，才可发送添加。待清理期间摘要首个字段为合成 MAC，独立于详情。"""
+    """在真实添加前先记录合成 MAC，异常中断后仍可核对。"""
     return db.execute("""
         INSERT INTO api_logs (environment_id, action, result, summary, cleanup_pending)
         VALUES (?, ?, 'checking', ?, 1)
     """, (env_id, "check_list:" + name, mac)).lastrowid
 
 
-def finish_list_check(db, env_id, log_id, status, summary, pending, details=None):
-    """只有本次检查尚未结束时才可写回结果。不再需要清理时移除合成 MAC。"""
-    updated = db.execute("""
-        UPDATE api_logs SET result=?, cleanup_pending=?, details=?,
-            summary=CASE WHEN ? THEN summary || ' ' ELSE '' END || ?
-        WHERE environment_id=? AND id=? AND action GLOB 'check_list:*'
+def end_list_check(db, env_id, log_id):
+    """无需待核对时移除临时记录，不保存检查历史。"""
+    deleted = db.execute("""
+        DELETE FROM api_logs WHERE environment_id=? AND id=? AND action GLOB 'check_list:*'
             AND cleanup_pending=1 AND result='checking'
-    """, (status, pending, details, pending, summary, env_id, log_id))
-    if not updated.rowcount:
+    """, (env_id, log_id))
+    if not deleted.rowcount:
         raise sqlite3.IntegrityError("列表检查记录不存在或已处理。")
-
-
-def list_checks(db, env_id):
-    """只取当前环境、最后一次配置失效标记之后各个列表的最新结果。"""
-    rows = db.execute("""
-        SELECT action, result, cleanup_pending FROM api_logs WHERE id IN (
-            SELECT MAX(id) FROM api_logs WHERE environment_id=? AND action GLOB 'check_list:*'
-              AND id > (SELECT COALESCE(MAX(id), 0) FROM api_logs
-                        WHERE environment_id=? AND action='reset_list_checks')
-            GROUP BY action
-        )
-    """, (env_id, env_id))
-    return {action.removeprefix("check_list:"): "review" if pending else result
-            for action, result, pending in rows}
-
-
-def invalidate_list_checks(db, env_id):
-    """关键配置变更后不再引用旧检查结果，保留所有待核对目标。"""
-    db.execute("""
-        INSERT INTO api_logs (environment_id, action, summary)
-        SELECT ?, 'reset_list_checks', 'DEX 配置已变化，原列表检查结果已失效。'
-        WHERE EXISTS (SELECT 1 FROM api_logs WHERE environment_id=? AND action GLOB 'check_list:*')
-    """, (env_id, env_id))
 
 
 def pending_cleanups(db, env_id):
@@ -295,11 +263,15 @@ def confirm_cleanup(db, env_id, log_id):
 
 
 def add_request(db, env_id, applicant, department, mac_raw, mac_normalized, list_name, purpose):
-    """只忽略有效申请的唯一键冲突，其余写入错误交由调用方回滚。"""
+    """直接登记。旧库未提交到 DEX 的同目标申请仅在重新登记时归档。"""
+    db.execute("""
+        UPDATE requests SET status='rejected', updated_at=datetime('now','localtime')
+        WHERE environment_id=? AND list_name=? AND mac_normalized=? AND status='pending'
+    """, (env_id, list_name, mac_normalized))
     created = db.execute(f"""
         INSERT INTO requests (environment_id, applicant, department, mac_raw,
-                              mac_normalized, list_name, purpose)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+                              mac_normalized, list_name, purpose, status, current_action)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'processing', 'approve')
         ON CONFLICT(environment_id, list_name, mac_normalized)
         WHERE status IN {_ACTIVE_STATES} DO NOTHING
     """, (env_id, applicant, department, mac_raw, mac_normalized, list_name, purpose))
@@ -315,12 +287,12 @@ def transition(db, env_id, rid, expected, status, current_action=None, expected_
     return updated.rowcount == 1
 
 
-def log_request(db, env_id, rid, action, outcome, summary, details=None):
-    """与业务状态共用写事务，详情仅接收已脱敏的 JSON 或 None。"""
+def log_request(db, env_id, rid, action, outcome, summary):
+    """仅记录登记的处理结果，与状态更新共用写事务。"""
     db.execute("""
-        INSERT INTO api_logs (environment_id, request_id, action, result, summary, details)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (env_id, rid, action, outcome, summary, details))
+        INSERT INTO api_logs (environment_id, request_id, action, result, summary)
+        VALUES (?, ?, ?, ?, ?)
+    """, (env_id, rid, action, outcome, summary))
 
 
 def recover_processing(db):
@@ -336,9 +308,11 @@ def recover_processing(db):
     """).rowcount
 
 
-# 同一申请可能多次撤销且结果未知，使用最近日志编号区分每次核对。
+# 同一登记可能多次删除且结果未知，使用最近日志编号区分每次核对。
 _REQUEST_SELECT = """
-    SELECT r.*, COALESCE(CASE WHEN r.status='unknown' THEN (
+    SELECT r.id, r.environment_id, r.mac_normalized, r.list_name, r.status, r.current_action,
+           r.applicant, r.department, r.purpose, r.created_at,
+           COALESCE(CASE WHEN r.status='unknown' THEN (
         SELECT CAST(MAX(id) AS TEXT) FROM api_logs
         WHERE environment_id=r.environment_id AND request_id=r.id
     ) END, '') AS confirmation_id
@@ -347,7 +321,10 @@ _REQUEST_SELECT = """
 
 
 def get_requests(db, env_id):
-    rows = db.execute(_REQUEST_SELECT + " ORDER BY created_at DESC, id DESC", (env_id,))
+    rows = db.execute(_REQUEST_SELECT + """
+        AND r.status IN ('processing','approved','unknown')
+        ORDER BY r.created_at DESC, r.id DESC
+    """, (env_id,))
     return [dict(row) for row in rows]
 
 
@@ -356,36 +333,9 @@ def get_request(db, env_id, rid):
     return dict(row) if row else None
 
 
-def expire_details(db):
-    """空串仅标记已过期。NULL 表示从未保存。保留摘要和临时值清理记录。"""
-    db.execute("""
-        UPDATE api_logs SET details=''
-        WHERE details <> '' AND datetime(created_at,'utc') <= datetime('now','-7 days')
-    """)
-
-
-_DETAIL_STATE = """
-    CASE WHEN action IN ('reject','confirm','recover','reset_list_checks') THEN 'local'
-         WHEN details IS NULL THEN 'unsaved'
-         WHEN details='' OR datetime(created_at,'utc') <= datetime('now','-7 days') THEN 'expired'
-         ELSE 'available' END
-"""
-
-
 def get_logs(db, env_id, rid):
-    rows = db.execute(f"""
-        SELECT id, environment_id, request_id, action, result, created_at,
-               CASE WHEN cleanup_pending=0 THEN summary
-                    WHEN instr(summary,' ')=0 THEN '临时 MAC 待核对。'
-                    ELSE substr(summary,instr(summary,' ')+1) END AS summary,
-               {_DETAIL_STATE} AS detail_state
-        FROM api_logs WHERE environment_id=? AND request_id IS ? ORDER BY created_at DESC, id DESC
+    rows = db.execute("""
+        SELECT id, environment_id, request_id, action, result, created_at, summary
+        FROM api_logs WHERE environment_id=? AND request_id=? ORDER BY created_at DESC, id DESC
     """, (env_id, rid))
     return [dict(row) for row in rows]
-
-
-def get_log_detail(db, env_id, log_id):
-    return db.execute(f"""
-        SELECT {_DETAIL_STATE} AS detail_state, details
-        FROM api_logs WHERE environment_id=? AND id=?
-    """, (env_id, log_id)).fetchone()

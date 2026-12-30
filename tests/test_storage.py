@@ -115,13 +115,16 @@ def test_unique_active_mac_list_per_environment():
             db.execute("UPDATE requests SET status=? WHERE id=?", (status, first))
             with raises(sqlite3.IntegrityError):
                 insert_request(db, a)
-        other_list = insert_request(db, a, list_name="Demo-Supplier")
-        insert_request(db, b)
+        other_list = insert_request(db, a, "approved", list_name="Demo-Supplier")
+        insert_request(db, b, "approved")
         assert storage.get_request(db, b, first) is None
         assert [r["id"] for r in storage.get_requests(db, a)] == [other_list, first]
         for status in ("revoked", "rejected", "api_failed"):
             db.execute("UPDATE requests SET status=? WHERE id=?", (status, first))
             first = insert_request(db, a)
+            visible, = storage.get_requests(db, a)
+            assert visible["id"] == other_list
+            assert "mac_raw" not in visible and "updated_at" not in visible
         with raises(sqlite3.IntegrityError):
             storage.delete_environment(db, a)
 
@@ -130,7 +133,7 @@ def test_log_ownership_and_cleanup():
     with temporary_database(), storage.connection(write=True) as db:
         a = storage.save_environment(db, {"name": "A"})
         b = storage.save_environment(db, {"name": "B"})
-        rid = insert_request(db, a)
+        rid = insert_request(db, a, "approved")
         sql = "INSERT INTO api_logs (environment_id, request_id, action) VALUES (?, ?, 'approve')"
         for params in ((b, rid), (a, 99999), (99999, None)):
             with raises(sqlite3.IntegrityError):
@@ -150,42 +153,26 @@ def test_log_ownership_and_cleanup():
         assert storage.get_logs(db, b, None) == []
 
 
-def test_check_results_scoped_to_list_environment_and_configuration():
+def test_finished_checks_leave_no_history():
     with temporary_database(), storage.connection(write=True) as db:
-        a = storage.save_environment(db, {"name": "A"})
-        b = storage.save_environment(db, {"name": "B"})
-        name, other = config.DEMO_LISTS[:2]
-        mac = "020000000001"
-        for env, target, result in ((a, name, "available"), (a, other, "denied"),
-                                    (b, name, "exists"), (a, name, "missing")):
-            log_id = storage.begin_list_check(db, env, target, mac)
-            storage.finish_list_check(db, env, log_id, result, "测试结果", False)
-        assert storage.list_checks(db, a) == {name: "missing", other: "denied"}
-        assert not storage.pending_cleanups(db, a)
-        assert mac not in str(storage.get_logs(db, a, None))
-        storage.invalidate_list_checks(db, a)
-        assert storage.list_checks(db, a) == {}
-        assert storage.list_checks(db, b) == {name: "exists"}
-        assert sum(row["summary"] == "测试结果" for row in storage.get_logs(db, a, None)) == 3
-        log_id = storage.begin_list_check(db, a, name, mac)
-        storage.finish_list_check(db, a, log_id, "available", "可用", False)
-        assert storage.list_checks(db, a) == {name: "available"}
+        env = storage.save_environment(db, {"name": "A"})
+        for target in config.DEMO_LISTS:
+            log_id = storage.begin_list_check(db, env, target, "020000000001")
+            storage.end_list_check(db, env, log_id)
+        assert not storage.pending_cleanups(db, env)
+        assert not db.execute("SELECT 1 FROM api_logs").fetchone()
 
 
-def test_pending_cleanup_survives_interruption_and_detail_expiry():
+def test_pending_cleanup_survives_interruption():
     with temporary_database():
         name = config.DEMO_LISTS[0]
         with storage.connection(write=True) as db:
             a = storage.save_environment(db, {"name": "A"})
             b = storage.save_environment(db, {"name": "B"})
             first = storage.begin_list_check(db, a, name, "020000000001")
-            storage.finish_list_check(db, a, first, "review", "需核对", True, "[]")
-            db.execute("UPDATE api_logs SET details=NULL")
-            storage.invalidate_list_checks(db, a)
             second = storage.begin_list_check(db, a, name, "020000000002")
         storage.init_db()
         with storage.connection(write=True) as db:
-            assert storage.list_checks(db, a) == {name: "review"}
             assert storage.pending_cleanups(db, b) == []
             targets = [dict(id=first, list_name=name, mac="020000000001"),
                        dict(id=second, list_name=name, mac="020000000002")]
@@ -194,13 +181,11 @@ def test_pending_cleanup_survives_interruption_and_detail_expiry():
             assert storage.confirm_cleanup(db, a, first)
             assert not storage.confirm_cleanup(db, a, first)
             assert storage.pending_cleanups(db, a) == targets[1:]
-            assert storage.list_checks(db, a) == {name: "review"}
             storage.delete_environment(db, a)
             assert storage.get_environment(db, a) and storage.list_environments(db)[0]["has_cleanup"]
             assert storage.confirm_cleanup(db, a, second)
             assert not storage.pending_cleanups(db, a)
-            assert storage.list_checks(db, a) == {name: "unchecked"}
-            assert "0200000000" not in str(storage.get_logs(db, a, None))
+            assert not db.execute("SELECT 1 FROM api_logs WHERE summary LIKE '%0200000000%'").fetchone()
             assert not storage.list_environments(db)[0]["has_cleanup"]
 
 
@@ -211,10 +196,10 @@ def test_check_cleanup_updates_are_transactional():
             b = storage.save_environment(db, {"name": "B"})
             log_id = storage.begin_list_check(db, a, config.DEMO_LISTS[2], "020000000003")
         with raises(sqlite3.Error), storage.connection(write=True) as db:
-            storage.finish_list_check(db, b, log_id, "available", "清理完成", False)
+            storage.end_list_check(db, b, log_id)
         with raises(sqlite3.Error), storage.connection(write=True) as db:
-            storage.finish_list_check(db, a, log_id, "available", "清理完成", False)
-            storage.finish_list_check(db, a, log_id, "missing", "错误覆盖", False)
+            storage.end_list_check(db, a, log_id)
+            storage.end_list_check(db, a, log_id)
         with storage.connection() as db:
             assert storage.pending_cleanups(db, a)[0]["id"] == log_id
 
@@ -242,19 +227,35 @@ def test_concurrent_submit_and_conditional_updates():
             with raises(sqlite3.IntegrityError):
                 storage.add_request(db, 999, "申请人", "部门", "020000000001", "020000000001",
                                     "Demo-Employee", "用途")
-            assert not storage.transition(db, b, rid, "pending", "rejected")
-            assert storage.transition(db, a, rid, "pending", "processing", "approve")
-            assert not storage.transition(db, a, rid, "pending", "rejected")
+            assert row["status"] == "processing" and row["current_action"] == "approve"
+            assert not storage.transition(db, b, rid, "processing", "approved")
+            assert not storage.transition(db, a, rid, "approved", "processing", "revoke")
             assert not storage.transition(db, a, rid, "processing", "revoked", expected_action="revoke")
             assert storage.get_request(db, a, rid)["current_action"] == "approve"
+
+
+def test_direct_registration_archives_only_same_target_legacy_pending():
+    with temporary_database(), storage.connection(write=True) as db:
+        env = storage.save_environment(db, {"name": "A"})
+        other = storage.save_environment(db, {"name": "B"})
+        old = insert_request(db, env)
+        other_env = insert_request(db, other)
+        other_list = insert_request(db, env, list_name="Demo-IoT")
+        assert not any(item["has_open"] for item in storage.list_environments(db))
+        rid = storage.add_request(db, env, "演示用户", "IT", "020000000001", "020000000001",
+                                  "Demo-Employee", "Demo测试")
+        assert rid != old and storage.get_request(db, env, rid)["status"] == "processing"
+        assert storage.get_request(db, env, old)["status"] == "rejected"
+        assert storage.get_request(db, other, other_env)["status"] == "pending"
+        assert storage.get_request(db, env, other_list)["status"] == "pending"
 
 
 def test_failed_log_rolls_back_status():
     with temporary_database():
         with storage.connection(write=True) as db:
             a = storage.save_environment(db, {"name": "A"})
-            rid = insert_request(db, a)
-            assert storage.transition(db, a, rid, "pending", "processing", "approve")
+            rid = storage.add_request(db, a, "演示用户", "IT", "020000000001", "020000000001",
+                                      "Demo-Employee", "Demo测试")
         with raises(sqlite3.IntegrityError), storage.connection(write=True) as db:
             assert storage.transition(db, a, rid, "processing", "approved", expected_action="approve")
             storage.log_request(db, a, rid, "approve", "success", None)
@@ -263,13 +264,13 @@ def test_failed_log_rolls_back_status():
             assert row["status"] == "processing" and row["current_action"] == "approve"
             assert not storage.get_logs(db, a, rid)
             assert storage.transition(db, a, rid, "processing", "approved", expected_action="approve")
-            storage.log_request(db, a, rid, "approve", "success", "批准成功", "[]")
+            storage.log_request(db, a, rid, "approve", "success", "登记成功")
         with storage.connection() as db:
             row = storage.get_request(db, a, rid)
             assert row["status"] == "approved" and row["current_action"] is None
             log, = storage.get_logs(db, a, rid)
             assert log["result"] == "success" and "details" not in log
-            assert db.execute("SELECT details FROM api_logs").fetchone()[0] == "[]"
+            assert db.execute("SELECT details FROM api_logs").fetchone()[0] is None
 
 
 def test_recover_interrupted_operations_once():
@@ -329,101 +330,48 @@ def save_dex(**changes):
                     dexapi_password="")
 
 
-def test_history_retains_summaries_and_cleanup_only_after_seven_days():
+def test_legacy_details_not_returned_and_past_retention_cleared():
     with temporary_database():
-        form = save_dex(save_details="yes")
+        save_dex()
         with storage.connection(write=True) as db:
-            a = 1
-            b = storage.save_environment(db, {"name": "另一环境"})
-            rid = insert_request(db, a)
-            storage.log_request(db, a, rid, "reject", "success", "本地拒绝")
-            storage.log_request(db, a, rid, "approve", "success", "只有摘要")
-            log = storage.begin_list_check(db, a, config.DEMO_LISTS[0], "020000000001")
-            storage.finish_list_check(db, a, log, "review", "核对原列表", True, '[{"step":"添加"}]')
-            db.execute("UPDATE api_logs SET created_at=datetime('now','localtime','-7 days') WHERE id=?", (log,))
-            other = storage.begin_list_check(db, b, config.DEMO_LISTS[0], "020000000002")
-        with raises(actions.ActionError):
-            actions.history_detail(dict(form, active_version="2"), log)
-        with raises(actions.ActionError):
-            actions.history_detail(form, other)
-        detail = actions.history_detail(form, log)
-        assert detail["data"]["detail_state"] == "expired" and not detail["api_calls"]
-        entry, = actions.history(form)["data"]["logs"]
-        assert entry["detail_state"] == "expired" and "核对原列表" in entry["summary"]
-        assert "020000000001" not in str(entry) and "details" not in entry
-        logs = actions.history(form, rid)["data"]["logs"]
-        assert [r["detail_state"] for r in logs] == ["unsaved", "local"]
+            db.execute("INSERT INTO settings VALUES ('save_details','yes')")
+            rid = insert_request(db, 1)
+            storage.log_request(db, 1, rid, "approve", "success", "旧摘要")
+            log = storage.begin_list_check(db, 1, config.DEMO_LISTS[0], "020000000001")
+            db.execute("UPDATE api_logs SET details='legacy content'")
+            db.execute("UPDATE api_logs SET created_at=datetime('now','localtime','-8 days') WHERE id=?", (log,))
+        storage.init_db()
+        assert "save_details" not in actions.page_data()
         with storage.connection() as db:
-            assert not db.execute("SELECT details FROM api_logs WHERE id=?", (log,)).fetchone()[0]
-            assert storage.pending_cleanups(db, a)[0]["mac"] == "020000000001"
-
-
-def test_unreadable_history_returns_no_body():
-    with temporary_database():
-        form = save_dex(save_details="yes")
-        for bad in ('[{"response":"PRIVATE"}]', 'PRIVATE', '{"safe_calls":[]}',
-                    '{"safe_calls":[{"path":null,"request_headers":{},"response":"PRIVATE"}]}',
-                    '{"safe_calls":[{"request":"PRIVATE","response":"PRIVATE"}]}'):
-            with storage.connection(write=True) as db:
-                storage.record_test(db, 1, 1, "dexapi", "仅保留摘要", "success", bad)
-            log = actions.history(form)["data"]["logs"][0]
-            result = actions.history_detail(form, log["id"])
-            assert not result["api_calls"] and result["data"]["detail_state"] == "unsaved"
-            assert "PRIVATE" not in str(log) + str(result)
+            entry, = storage.get_logs(db, 1, rid)
+            assert entry["summary"] == "旧摘要" and "details" not in entry and "detail_state" not in entry
+            assert db.execute("SELECT details FROM api_logs WHERE id=?", (log,)).fetchone()[0] is None
+            assert db.execute("SELECT details FROM api_logs WHERE request_id=?", (rid,)).fetchone()[0] == "legacy content"
+            assert storage.pending_cleanups(db, 1)[0]["mac"] == "020000000001"
 
 
 def test_connection_summary_and_time():
     with temporary_database():
         form = save_dex()
-        assert actions.page_data()["save_details"] is False
-        result = dict(success=True, message="认证成功", data={}, api_calls=[
-            dict(path="/fsapi/niCore/Lists", outcome="success", http_status=200)])
-        with patch("fsc_web_demo.forescout.test_fsapi_auth", return_value=result) as send:
+        result = dict(success=True, message="认证成功", data={}, api_calls=[])
+        missing = dict(success=False, message="列表不存在", data={"list_status": "missing"}, api_calls=[])
+        with patch("fsc_web_demo.forescout.test_fsapi_auth", return_value=result) as send, \
+                patch("fsc_web_demo.forescout.fsapi_add_list_value", return_value=missing) as add:
             answer = actions.test_connection("dexapi", form)
             assert answer["data"]["persisted"] is True
             send.assert_called_once_with("example.invalid", "sample-account", "sample-user",
                                          " + & = % ", fingerprint="")
+            assert add.call_count == 4
         active = actions.page_data()["active"]
         assert active["dexapi_tested_at"] and active["dexapi_summary"]
         assert active["dexapi_tested_at"] == answer["data"]["tested_at"]
         assert active["dexapi_summary"] == answer["data"]["summary"]
         assert not active["webapi_tested_at"] and not active["webapi_summary"]
         with storage.connection() as db:
-            log, = db.execute("SELECT * FROM api_logs")
-            assert log["environment_id"] == 1 and log["details"] is None
+            assert not db.execute("SELECT 1 FROM api_logs").fetchone()
 
 
 PIN = "a1" * 32
-
-
-def test_pin_requires_confirmation_and_fresh_verification():
-    with temporary_database(), patch("fsc_web_demo.security.certificate_fingerprint",
-                                     return_value=PIN) as inspect:
-        new = dex_form()
-        assert actions.certificate("inspect", new)["data"]["fingerprint"] == PIN
-        with raises(actions.ActionError):
-            actions.certificate("trust", dict(new, confirm="yes", fingerprint=PIN))
-        form = save_dex()
-        with storage.connection(write=True) as db:
-            storage.save_environment(db, dict(id=1, webapi_summary="verified", dexapi_summary="ok"))
-        with raises(actions.ActionError):
-            actions.certificate("trust", dict(form, fingerprint=PIN))
-        with raises(actions.ActionError):
-            actions.certificate("trust", dict(form, confirm="yes", fingerprint="b2" * 32))
-        assert actions.page_data()["active"]["cert_fingerprint"] == ""
-        actions.certificate("trust", dict(form, confirm="yes", fingerprint=PIN))
-        assert inspect.call_count == 3
-        active = actions.page_data()["active"]
-        assert active["version"] == 2 and active["cert_fingerprint"] == PIN
-        assert not active["dexapi_summary"] and not active["webapi_summary"]
-        with raises(actions.ActionError):
-            actions.certificate("clear", dict(form, confirm="yes"))
-        form.update(version="2", active_version="2")
-        with actions.write_lock, raises(actions.ActionError):
-            actions.certificate("clear", dict(form, confirm="yes"))
-        actions.certificate("clear", dict(form, confirm="yes"))
-        assert actions.page_data()["active"]["cert_fingerprint"] == ""
-        assert inspect.call_count == 3
 
 
 def test_unsaved_target_or_credentials_cannot_overwrite_summary():
@@ -432,7 +380,9 @@ def test_unsaved_target_or_credentials_cannot_overwrite_summary():
         with storage.connection(write=True) as db:
             storage.save_environment(db, dict(id=1, cert_fingerprint=PIN, dexapi_summary="old"))
         result = dict(success=True, message="认证成功", data={}, api_calls=[])
-        with patch("fsc_web_demo.forescout.test_fsapi_auth", return_value=result) as send:
+        missing = dict(success=False, message="列表不存在", data={"list_status": "missing"}, api_calls=[])
+        with patch("fsc_web_demo.forescout.test_fsapi_auth", return_value=result) as send, \
+                patch("fsc_web_demo.forescout.fsapi_add_list_value", return_value=missing) as add:
             for changed, pin in (
                 (dict(form, server="other.invalid", dexapi_password="new"), ""),
                 (dict(form, version="0", environment_id="0", dexapi_password="new"), ""),
@@ -444,34 +394,37 @@ def test_unsaved_target_or_credentials_cannot_overwrite_summary():
                             dict(form, version="9", dexapi_password="entered")):
                 with raises(actions.ActionError):
                     actions.test_connection("dexapi", changed)
-            assert send.call_count == 3
+            assert send.call_count == 3 and add.call_count == 12
         assert actions.page_data()["active"]["dexapi_summary"] == "old"
         with storage.connection() as db:
-            assert not storage.get_logs(db, 1, None)
+            assert not db.execute("SELECT 1 FROM api_logs").fetchone()
 
 
-def test_changes_during_connection_discard_results():
+def test_changes_during_webapi_connection_discard_results():
     with temporary_database():
-        form = save_dex()
+        form = save_dex(webapi_username="reader", webapi_password="sample-password")
+        form.update(webapi_username="reader", webapi_password="")
+
         def switch(*args, **kwargs):
-            # 测试期间可以写库、切换环境。迟到的结果不能覆盖新配置。
+            # 只读的 Web API 测试不阻塞环境切换，旧结果不可覆盖新配置。
             actions.change_environment("save", dex_form(name="乙", active_id="1", active_version="1"))
             return dict(success=True, message="认证成功", data={}, api_calls=[])
-        with patch("fsc_web_demo.forescout.test_fsapi_auth", side_effect=switch), \
+
+        with patch("fsc_web_demo.forescout.test_webapi", side_effect=switch), \
                 raises(actions.ActionError) as conflict:
-            actions.test_connection("dexapi", form)
+            actions.test_connection("webapi", form)
         assert conflict.exception.status == 409
         with storage.connection() as db:
             assert storage.active_id(db) == 2
             for env_id in (1, 2):
-                assert not storage.get_environment(db, env_id)["dexapi_summary"]
-                assert not storage.get_logs(db, env_id, None)
+                assert not storage.get_environment(db, env_id)["webapi_summary"]
+            assert not db.execute("SELECT 1 FROM api_logs").fetchone()
 
 
-def test_saved_failure_and_optional_details():
+def test_saved_failure_only_updates_connection_summary():
     with temporary_database():
         form = save_dex(save_details="yes")
-        assert actions.page_data()["save_details"] is True
+        assert "save_details" not in actions.page_data()
         message = "example.invalid sample-user 192.0.2.7 020000000123"
         call = dict(outcome="failed", path="/fsapi/niCore/Lists", fsapi_code="FSAPI_ERROR",
                     fsapi_message=message, response=message, http_status=200)
@@ -480,15 +433,11 @@ def test_saved_failure_and_optional_details():
             answer = actions.test_connection("dexapi", form)
         assert answer["data"]["persisted"] and answer["api_calls"][0]["fsapi_message"] == message
         with storage.connection() as db:
-            log, = db.execute("SELECT * FROM api_logs")
-            assert log["result"] == "failed" and "FSAPI_ERROR" in log["details"]
-            for item in message.split():
-                assert item not in log["details"]
-        actions.change_environment("save", form)
-        assert actions.page_data()["save_details"] is False
+            assert not db.execute("SELECT 1 FROM api_logs").fetchone()
+            assert storage.get_environment(db, 1)["dexapi_summary"] == "认证未通过"
 
 
-def test_webapi_log_hides_token_and_preserves_partial_failure():
+def test_webapi_response_hides_token_and_preserves_partial_failure():
     with temporary_database():
         form = save_dex(save_details="yes", webapi_username="sample-reader", webapi_password="private-web")
         form.update(webapi_username="sample-reader", webapi_password="")
@@ -501,10 +450,11 @@ def test_webapi_log_hides_token_and_preserves_partial_failure():
         assert send.call_count == 2
         assert [call["outcome"] for call in result["api_calls"]] == ["success", "failed"]
         with storage.connection() as db:
-            row, = db.execute("SELECT * FROM api_logs")
-            assert row["result"] == "failed" and "/api/hostfields" in row["details"]
+            assert not db.execute("SELECT 1 FROM api_logs").fetchone()
+            summary = storage.get_environment(db, 1)["webapi_summary"]
+            assert summary == result["message"]
             for item in ("synthetic.example", "private-web", "private-error", "sample-reader", "example.invalid"):
-                assert item not in str(result) and item not in str(dict(row))
+                assert item not in str(result) and item not in summary
 
 
 if __name__ == "__main__":

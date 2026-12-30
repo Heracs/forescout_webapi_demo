@@ -38,29 +38,44 @@ def mask_password(pwd: str) -> str:
 mask_basic_auth = mask_jwt = mask_password
 
 
-def _connect(server, timeout, *, manual):
-    if manual:
-        # 仅用于无凭据查看证书，或在同一连接上核对已确认的完整指纹。
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-    else:
-        context = ssl.create_default_context()
-    return http.client.HTTPSConnection(server, 443, timeout=timeout, context=context)
+# 仅在本次 Demo 进程内记住自签名证书，无需用户在页面操作。
+_demo_peers = {}
 
 
-def _peer_fingerprint(conn):
-    cert = conn.sock.getpeercert(binary_form=True)
-    if not cert:
-        raise ssl.SSLError("服务器未提供证书")
-    return hashlib.sha256(cert).hexdigest()
+def _connect(server, timeout, fingerprint):
+    pin = fingerprint or _demo_peers.get(server)
+    if not pin:
+        conn = http.client.HTTPSConnection(server, 443, timeout=timeout, context=ssl.create_default_context())
+        conn.auto_open = False
+        try:
+            conn.connect()
+            return conn
+        except ssl.SSLCertVerificationError as exc:
+            conn.close()
+            # 仅接受自签名叶证书。其他证书错误不降级，握手阶段尚未发送 HTTP。
+            if getattr(exc, "verify_code", None) != 18:
+                raise
+        except OSError:
+            conn.close()
+            raise
 
-
-def certificate_fingerprint(server, timeout=10):
-    """仅进行 TLS 握手，不发送 HTTP 请求。"""
-    with closing(_connect(server, timeout, manual=True)) as conn:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    conn = http.client.HTTPSConnection(server, 443, timeout=timeout, context=context)
+    conn.auto_open = False
+    try:
         conn.connect()
-        return _peer_fingerprint(conn)
+        cert = conn.sock.getpeercert(binary_form=True)
+        if not cert:
+            raise ssl.SSLError("服务器未提供证书")
+        actual = hashlib.sha256(cert).hexdigest()
+        if actual != (pin or _demo_peers.setdefault(server, actual)):
+            raise ssl.SSLCertVerificationError("服务器证书已变化")
+        return conn
+    except OSError:
+        conn.close()
+        raise
 
 
 def https_request(server, method, path, headers, body, timeout, fingerprint=""):
@@ -69,26 +84,21 @@ def https_request(server, method, path, headers, body, timeout, fingerprint=""):
     result = dict(status=None, body=b"", sent=False, error="", too_large=False)
     limit = DEX_RESPONSE_LIMIT if path.startswith("/fsapi/") else WEB_RESPONSE_LIMIT
     try:
-        with closing(_connect(server, timeout, manual=bool(fingerprint))) as conn:
-            conn.auto_open = False
-            conn.connect()
-            if fingerprint and _peer_fingerprint(conn) != fingerprint:
-                result["error"] = "服务器证书指纹已变化，未发送凭据。请独立核对新证书。"
-            else:
-                result["sent"] = True
-                conn.request(method, path, body=body, headers=headers)
-                with closing(conn.getresponse()) as response:
-                    result["status"] = response.status
-                    expected = response.length
-                    content = response.read(limit + 1)
-                    if len(content) > limit:
-                        result.update(too_large=True, error="响应超过读取上限。", size_bytes=len(content))
-                    elif expected is not None and len(content) != expected:
-                        result["error"] = "响应传输不完整。"
-                    else:
-                        result["body"] = content
+        with closing(_connect(server, timeout, fingerprint)) as conn:
+            result["sent"] = True
+            conn.request(method, path, body=body, headers=headers)
+            with closing(conn.getresponse()) as response:
+                result["status"] = response.status
+                expected = response.length
+                content = response.read(limit + 1)
+                if len(content) > limit:
+                    result.update(too_large=True, error="响应超过读取上限。", size_bytes=len(content))
+                elif expected is not None and len(content) != expected:
+                    result["error"] = "响应传输不完整。"
+                else:
+                    result["body"] = content
     except ssl.SSLCertVerificationError:
-        result["error"] = "证书或主机名验证失败，未发送凭据。自签证书请先独立核对指纹。"
+        result["error"] = "服务器证书已变化或验证失败，未发送凭据。请核对服务器地址和证书。"
     except (socket.timeout, TimeoutError):
         result["error"] = "请求超时。"
     except ssl.SSLError:

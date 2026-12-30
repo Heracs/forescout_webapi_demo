@@ -10,9 +10,9 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import __version__, actions, events, storage
+from . import __version__, actions, events, host_query, storage
 from .views import (page_setup, page_scenario1_request, page_scenario1_admin,
-                    page_security_event, page_placeholder, _request_row)
+                    page_security_event, page_host_query, _request_row)
 
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {
@@ -27,9 +27,9 @@ class FormError(ValueError):
         self.status = status
 
 
-def request_id(value, label="申请"):
+def request_id(value):
     if not re.fullmatch(r"[0-9]{1,19}", value) or not 0 < int(value) < 2**63:
-        raise FormError(400, f"{label}编号无效")
+        raise FormError(400, "登记编号无效")
     return int(value)
 
 
@@ -100,35 +100,11 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
             self._html(page_scenario1_admin(actions.page_data(include_requests=True)))
         elif match := re.fullmatch(r"/api/preview/(webapi|dexapi)", path):
             self._json(actions.preview(self._request_context(), match[1]))
-        elif match := re.fullmatch(r"/api/scenario/mac-list/([^/]*)/preview/(approve|revoke)", path):
-            rid = request_id(match[1])
-            self._json(actions.preview(self._request_context(), match[2], rid))
-        elif path == "/api/setup/logs":
-            self._json(actions.history(self._request_context()))
-        elif match := re.fullmatch(r"/api/logs/([^/]*)", path):
-            log_id = request_id(match[1], "日志")
-            self._json(actions.history_detail(self._request_context(), log_id))
-        elif path == "/api/scenario/mac-list/requests":
-            data = actions.page_data(include_requests=True)
-            self._json({"success": True, "data": {"requests": data["requests"]}})
         elif match := re.fullmatch(r"/api/scenario/mac-list/([^/]*)/status", path):
             rid = request_id(match[1])
             self._json(actions.request_status(self._request_context(), rid))
-        elif match := re.fullmatch(r"/api/scenario/mac-list/([^/]*)/logs", path):
-            rid = request_id(match[1])
-            if "X-Environment-Id" in self.headers or "X-Environment-Version" in self.headers:
-                self._json(actions.history(self._request_context(), rid))
-            else:
-                # 保留原有只读摘要入口，详情始终需要当前环境和版本。
-                self._json({"success": True, "data": {"logs": actions.request_logs(rid)}})
-        elif path == "/scenario/host-query":
-            self._html(page_placeholder(actions.page_data(), "场景二：Host Query",
-                "按 IP/MAC 查询 Forescout 主机详细信息，包括在线状态、分类、操作系统、所属组等。",
-                "scenario2"))
-        elif path == "/scenario/policy-recheck":
-            self._html(page_placeholder(actions.page_data(), "场景三：Policy Recheck",
-                "对指定终端触发 Forescout 策略重检，验证策略匹配结果。",
-                "scenario3"))
+        elif path in ("/demo/host-query", "/scenario/host-query"):
+            self._html(page_host_query(actions.page_data()))
         else:
             self._error(404, "请求路径不存在")
 
@@ -138,17 +114,16 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
         if not self._local_request():
             return self._error(403, "请求来源与本机页面不一致")
         path = self.path.partition("?")[0]
+        if path == "/api/scenario/host-query":
+            return self._json(host_query.run(self._request_context(), self._parse_form(body)))
         operation = re.fullmatch(r"/setup/(save|switch|disable|enable|delete)", path)
-        certificate = re.fullmatch(r"/api/setup/certificate/(inspect|trust|clear)", path)
-        action = re.fullmatch(r"/api/scenario/mac-list/([^/]*)/(approve|reject|revoke|confirm)", path)
+        action = re.fullmatch(r"/api/scenario/mac-list/([^/]*)/(revoke|confirm)", path)
         event = re.fullmatch(r"/api/scenario/security-event/([a-z-]+)", path)
         if event and event[1] in events.OPERATIONS:
             return self._json(events.run(self._request_context(), event[1], self._parse_form(body)))
         tests = {"/api/setup/test-webapi": "webapi", "/api/setup/test-dexfsapi": "dexapi"}
-        list_actions = {"/api/setup/check-list": actions.check_list,
-                        "/api/setup/confirm-cleanup": actions.confirm_cleanup}
-        if not (operation or action or certificate or path in tests or path in list_actions
-                or path == "/api/scenario/mac-list/submit"):
+        if not (operation or action or path in tests
+                or path in ("/api/setup/confirm-cleanup", "/api/scenario/mac-list/register")):
             return self._error(404, "请求路径不存在")
 
         form = self._parse_form(body)
@@ -160,12 +135,10 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
         elif operation:
             message = actions.change_environment(operation[1], form)
             return self._json({"success": True, "message": message})
-        elif certificate:
-            return self._json(actions.certificate(certificate[1], form))
         elif path in tests:
             return self._json(actions.test_connection(tests[path], form))
-        elif path in list_actions:
-            return self._json(list_actions[path](form))
+        elif path == "/api/setup/confirm-cleanup":
+            return self._json(actions.confirm_cleanup(form))
 
         self._json(actions.submit_request(form))
 
@@ -239,7 +212,12 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
     def _json(self, data: dict, status: int = 200):
         result = {"message": "", "data": {}, "api_calls": [], **data}
         if "request" in result["data"]:
-            result["data"]["row_html"] = _request_row(result["data"]["request"])
+            row = result["data"]["request"]
+            result["data"]["row_html"] = _request_row(row)
+            if not result["data"]["row_html"]:
+                # 结束记录只用于核对状态和移除页面行，不再回传登记人信息。
+                result["data"]["request"] = {k: row[k] for k in (
+                    "id", "environment_id", "status", "mac_normalized", "list_name")}
         self._send(json.dumps(result, ensure_ascii=False).encode("utf-8"), "application/json", status)
 
     def log_message(self, format, *args):
@@ -264,7 +242,6 @@ def start_server(host: str, port: int, ssl_enabled: bool = False):
                     server.socket = ctx.wrap_socket(server.socket, server_side=True)
                 with storage.connection(write=True) as db:
                     storage.recover_processing(db)
-                    storage.expire_details(db)
                 proto = "https" if ssl_enabled else "http"
                 print(f"Forescout Web API Demo v{__version__} running on {proto}://{host}:{server.server_port}", flush=True)
                 server.serve_forever()

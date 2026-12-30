@@ -1,9 +1,7 @@
 """从当前页面的环境快照生成 HTML，不读取数据库或凭据。"""
-import json
-
-from .config import DEMO_LISTS
+from .config import DEMO_TAGS
 from .template import (
-    LIST_SCENES, LIST_STATUS, h, list_options, render_log_placeholder, render_setup_redirect,
+    h, list_options, render_log_placeholder, render_setup_redirect,
     render_split_page, render_sub_tabs, status_label,
 )
 
@@ -27,7 +25,7 @@ def _environment_row(active, env):
     if env["enabled"]:
         if not current:
             buttons.append('<button type="button" class="btn btn-primary" data-action="/setup/switch">切换</button>')
-        warn = "仍有待处理或未撤销的申请。" if env["has_open"] else ""
+        warn = "仍有待处理或未删除的登记。" if env["has_open"] else ""
         if env["has_cleanup"]:
             warn += "仍有待核对的清理记录。"
         buttons.append(f'<button type="button" class="btn btn-gray" data-action="/setup/disable" '
@@ -70,7 +68,7 @@ def _accounts(env):
         fields.append(f"""
           <div class="service-title">
             <h3>{label} <span>{role}</span></h3>
-            <button type="button" data-preview="{key}">预览 {label} {"请求" if key == "webapi" else "零目标请求"}</button>
+            <button type="button" data-preview="{key}">预览 {label} {"请求" if key == "webapi" else "认证请求"}</button>
           </div>
           <small class="service-state" id="{key}-summary">{status}</small>
           <div class="field-grid">
@@ -88,60 +86,21 @@ def _accounts(env):
     return "".join(fields)
 
 
-def _certificate(env):
-    pin = env.get("cert_fingerprint")
-    current = ""
-    trust = ""
-    if pin:
-        current = f"""<div id="saved-cert">已固定的 SHA-256 指纹<code>{h(pin)}</code>
-          <button type="button" class="btn btn-gray" data-action="/api/setup/certificate/clear"
-                  data-confirm="恢复系统证书验证并清除两项测试摘要？未保存的修改将丢失。">恢复系统验证</button></div>"""
-    if env:
-        trust = """<button type="button" id="trust-cert" hidden class="btn btn-primary"
-                   data-action="/api/setup/certificate/trust"
-                   data-confirm="已通过独立可信渠道核对完整指纹，确认固定该证书？这会清除两项测试摘要，未保存的修改将丢失。">已核对，固定证书</button>"""
-    return f"""<details class="certificate" data-server="{h(env.get('server'))}">
-      <summary>HTTPS 证书 · {"已固定证书" if pin else "默认系统验证"}</summary>
-      <p class="field-hint">默认验证证书链和主机名。使用自签证书时，请先获取 SHA-256 指纹并通过独立可信渠道核对。</p>
-      {current}
-      <button type="button" class="btn btn-gray" data-action="/api/setup/certificate/inspect">获取指纹（不发送凭据）</button>
-      <code id="inspected-cert" aria-live="polite"></code>
-      {trust}
-    </details>"""
-
-
-def _list_checks(env, data):
-    enabled = env.get("dexapi_password_set")
-    option = f"""<label class="detail-setting">
-        <input type="checkbox" name="check_lists" value="yes"{"" if enabled else " disabled"}>
-        同时检查四个演示列表（可选）</label>
-      <p class="field-hint">默认只做零目标认证，无需列表或自定义属性。选测需先保存 DEX 配置，
-        认证通过后会在专用列表中真实增删临时 MAC，可能触发策略。</p>"""
+def _pending_cleanups(env, data):
     if not env:
-        return option
-    checks = data.get("list_checks", {})
-    rows = []
-    for name in DEMO_LISTS:
-        status = checks.get(name, "unchecked")
-        rows.append(f"""<div id="check-{name}" data-status="{h(status)}">
-            {name} · <strong>{LIST_STATUS.get(status, "未检查")}</strong>
-            <small>影响{LIST_SCENES[name]}，请在 Forescout 创建该列表后重新检查。</small>
-          </div>""")
+        return ""
     pending = []
     for item in data.get("pending_cleanups", []):
         target = f'{h(env["name"])} · {h(item["list_name"])} · {h(item["mac"])}'
         pending.append(f"""<div><code>{target}</code>
             <button type="button" class="btn btn-gray" data-action="/api/setup/confirm-cleanup"
                     data-log-id="{h(item['id'])}">已核对清理</button></div>""")
-    return option + f"""
-      <div id="list-checks" data-labels="{h(json.dumps(LIST_STATUS, ensure_ascii=False))}" aria-live="polite">
-        <b>已保存环境的最近检查结果</b>{"".join(rows)}
-      </div>
-      <div id="pending-cleanups" class="warning-box" data-environment="{h(env["name"])}"{"" if pending else " hidden"}>
-        <strong>临时 MAC 待核对</strong>
+    return f"""
+      <details id="pending-cleanups" data-environment="{h(env["name"])}"{"" if pending else " hidden"}>
+        <summary>未确认清理的临时 MAC</summary>
         <p>请在原环境核对以下列表。确认临时值已不存在后再标记，仅更新本地记录。</p>
         {"".join(pending)}
-      </div>"""
+      </details>"""
 
 
 def page_setup(data, new=False):
@@ -162,170 +121,140 @@ def page_setup(data, new=False):
             <input id="name" name="name" value="{h(env.get('name'))}" required>
           </div>
           <div class="form-group">
-            <label for="description">说明（可选）</label>
-            <input id="description" name="description" value="{h(env.get('description'))}">
+            <label for="server">Forescout 服务器地址</label>
+            <input id="server" name="server" value="{h(env.get('server'))}" placeholder="192.168.1.10 或域名"
+                   required {"readonly" if locked else ""}>
           </div>
         </div>
-        <div class="form-group">
-          <label for="server">Forescout 服务器地址</label>
-          <input id="server" name="server" value="{h(env.get('server'))}" placeholder="192.0.2.10 或域名"
-                 required {"readonly" if locked else ""}>
-          {lock_hint}
-        </div>
-        {_certificate(env)}
+        {lock_hint}
         {_accounts(env)}
-        <p class="field-hint">两套 API 可单独配置。更换服务器或账号时，请重填相应密码。密码仅在本机可逆混淆保存，未加密。</p>
-        <label class="detail-setting"><input type="checkbox" name="save_details" value="yes"{' checked' if data.get('save_details') else ''}>
-          保存脱敏调用详情 7 天（所有环境，保存配置后生效）</label>
-        {_list_checks(env, data)}
+        <p class="field-hint">DEX 认证通过后自动检查四个演示列表，临时增删测试 MAC，可能触发策略。</p>
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">{"保存配置" if env else "保存并启用"}</button>
           {cancel}
           <button type="button" class="btn btn-success" data-service="webapi" data-action="/api/setup/test-webapi">测试 Web API</button>
           <button type="button" class="btn btn-success" data-service="dexapi" data-action="/api/setup/test-dexfsapi">测试 DEX</button>
         </div>
-        <p class="field-hint">保存只更新本机配置。测试不会保存表单。Web API 验证登录和字段读取权限。</p>
+        <p class="field-hint">可单独配置任一 API。测试不保存表单，密码仅在本机混淆保存。</p>
+        {_pending_cleanups(env, data)}
       </form>
     </div>"""
-    guide = render_log_placeholder("先预览请求，再测试连接",
-        "预览标记为“未发送”。测试 Web API 可查看字段清单，测试 DEX 默认只验证零目标认证。")
+    guide = render_log_placeholder("测试连接，查看调用过程",
+        "Web API 可查看终端字段，DEX 可检查演示列表。预览标记为“未发送”。")
     return render_split_page(active, "系统初始化", left, guide, active_nav="setup")
 
 
 _SCENARIO1_DESC = """<header class="scenario-desc">
     <div><h1>MAB 白名单预登记</h1>
-    <p>设备首次接入前即可登记 MAC，批准后由 DEX 写入列表。实际准入取决于现场策略。</p></div>
-    <ol><li>提交申请</li><li>审批写入</li><li>核对策略</li></ol>
+    <p>终端无需提前上线。提交后通过 DEX 直接写入 Forescout 列表，实际准入取决于现场策略。</p></div>
   </header>"""
 
 
-def _mac_page(active, title, body, admin=False):
+def _mac_page(active, body, admin=False):
     tabs = render_sub_tabs([
-        ("用户申请", "/demo/mac-list/request", not admin),
-        ("管理审批", "/admin/mac-list/requests", admin),
+        ("终端登记", "/demo/mac-list/request", not admin),
+        ("登记管理", "/admin/mac-list/requests", admin),
     ])
     if not active or not active.get("dexapi_password_set"):
-        guide = render_log_placeholder("先配置 DEX", "演示 MAC 准入登记只需 DEX 账号，无需 Web API 账号。")
+        guide = render_log_placeholder("先配置 DEX", "MAC 准入登记只需 DEX 账号。")
     elif admin:
-        guide = render_log_placeholder("选择申请，预览列表变更",
-            "预览不会发送请求。批准或撤销后，可在这里核对目标列表、XML 报文与 Forescout 回执。")
+        guide = render_log_placeholder("从列表删除 MAC",
+            "确认删除后，可在这里查看 DEX 删除请求和 Forescout 回执。")
     else:
-        guide = render_log_placeholder("设备无需提前上线",
-            "提交申请只保存本地记录。进入“管理审批”，即可预览 DEX 将发送的 XML 请求。")
-    return render_split_page(active, title, body, guide,
+        guide = render_log_placeholder("将 MAC 加入列表",
+            "提交登记后，可在这里查看 DEX 添加请求和 Forescout 回执。")
+    return render_split_page(active, "登记管理" if admin else "终端登记", body, guide,
                              scenario_desc=_SCENARIO1_DESC, sub_tabs=tabs, active_nav="mac-list")
 
 
 def page_scenario1_request(data):
     active = data["active"]
     if not active:
-        return _mac_page(None, "MAC List 申请", render_setup_redirect())
+        return _mac_page(None, render_setup_redirect())
     if not active["dexapi_password_set"]:
-        return _mac_page(active, "MAC List 申请", '<div class="warning-box">当前环境未配置 DEX，'
+        return _mac_page(active, '<div class="warning-box">当前环境未配置 DEX，'
                          '<a href="/setup">前往初始化配置</a></div>')
-    checks = data.get("list_checks", {})
-    hints = "".join(f'<p class="status-unknown">{name} 缺失，影响{LIST_SCENES[name]}。'
-                    '请在 Forescout 创建该列表后重新检查。</p>'
-                    for name in DEMO_LISTS if checks.get(name) == "missing")
     left = f"""<div class="card">
       <h2>登记终端 MAC</h2>
-      <form id="request-form" method="post" action="/api/scenario/mac-list/submit">
+      <form id="request-form" method="post" action="/api/scenario/mac-list/register">
         {_context(active, active)}
-        <div class="field-grid">
-          <div class="form-group">
-            <label for="applicant">申请人姓名</label>
-            <input id="applicant" name="applicant" required pattern=".*\\S.*" title="请输入姓名" placeholder="张三">
-          </div>
-          <div class="form-group">
-            <label for="department">申请人部门</label>
-            <input id="department" name="department" required pattern=".*\\S.*" title="请输入部门" placeholder="IT">
-          </div>
-        </div>
         <div class="form-group">
           <label for="mac">终端 MAC 地址</label>
           <input id="mac" name="mac" required placeholder="020000abcdef 或 02:00:00:ab:cd:ef">
-          <div class="field-hint">请仅使用受控测试设备的单播 MAC，支持连续、冒号、短横线和点分写法。</div>
         </div>
         <div class="form-group">
           <label for="list_name">目标列表</label>
           <select id="list_name" name="list_name" required>
             <option value="">— 请选择 —</option>
-            {list_options(checks)}
+            {list_options()}
           </select>
-          <div class="field-hint">{hints}未检查的列表仍可申请，请先确认专用列表已建好。
-            <a href="/setup">前往初始化检查</a></div>
+          <div class="field-hint">请使用专用演示列表和测试终端。</div>
         </div>
-        <div class="form-group">
-          <label for="purpose">用途（可不填）</label>
-          <input id="purpose" name="purpose" placeholder="Demo测试">
+        <div class="field-grid">
+          <div class="form-group">
+            <label for="applicant">姓名（可选）</label>
+            <input id="applicant" name="applicant" placeholder="演示用户">
+          </div>
+          <div class="form-group">
+            <label for="department">部门（可选）</label>
+            <input id="department" name="department" placeholder="IT">
+          </div>
+          <div class="form-group">
+            <label for="purpose">用途（可选）</label>
+            <input id="purpose" name="purpose" placeholder="Demo测试">
+          </div>
         </div>
         <div class="form-actions">
-          <button type="submit" class="btn btn-primary">提交申请</button>
+          <button type="submit" class="btn btn-primary">提交登记</button>
           <button type="reset" class="btn btn-gray">清空</button>
         </div>
       </form>
       <div id="result-area" class="form-result" role="status"></div>
     </div>"""
-    return _mac_page(active, "MAC List 申请", left)
-
-
-_GROUPS = {"pending": "待审批", "processing": "处理中", "unknown": "需要确认", "history": "历史记录"}
+    return _mac_page(active, left)
 
 
 def _request_row(row):
-    rid = h(row["id"])
     status = row["status"]
+    if status not in ("approved", "processing", "unknown"):
+        return ""
+    rid = h(row["id"])
     url = f"/api/scenario/mac-list/{rid}"
-    current = row["current_action"] if status in ("processing", "unknown") else ""
-    operation = {"approve": "批准", "revoke": "撤销"}.get(current, "")
-    actions = ""
-    if status == "pending":
-        actions = ('<button type="button" data-preview="approve">预览批准</button> '
-                   f'<button class="btn btn-success" data-action="{url}/approve">批准</button> '
-                   f'<button class="btn btn-danger" data-action="{url}/reject">拒绝</button>')
-    elif status == "approved":
-        actions = ('<button type="button" data-preview="revoke">预览撤销</button> '
-                   f'<button class="btn btn-danger" data-action="{url}/revoke">撤销</button>')
+    current = row["current_action"] or ""
+    operation = {"approve": "登记", "revoke": "删除"}.get(current, "")
+    if status == "approved":
+        actions = f'<button class="btn btn-danger" data-action="{url}/revoke">删除</button>'
     elif status == "processing":
         actions = f'<button class="btn btn-gray" data-action="{url}/status">查询进度</button>'
-    elif status == "unknown" and operation:
-        actions = f"""<details data-confirmation-id="{h(row['confirmation_id'])}"><summary>确认执行结果</summary>
+    else:
+        actions = f"""<details data-confirmation-id="{h(row['confirmation_id'])}"><summary>核对{operation}结果</summary>
           <small>请先在 Forescout 核对。仅更新本地记录，无法确认时请保留未知。</small>
           <button class="btn btn-primary" data-action="{url}/confirm" data-decision="present">列表中存在</button>
           <button class="btn btn-gray" data-action="{url}/confirm" data-decision="absent">列表中不存在</button>
         </details>"""
-    return f"""<tr data-rid="{rid}" data-created="{h(row['created_at'])}" data-status="{h(status)}"
+    return f"""<tr data-rid="{rid}" data-status="{h(status)}"
         data-current-action="{h(current)}" data-list="{h(row['list_name'])}" data-mac="{h(row['mac_normalized'])}">
       <td class="request-title"><span class="mac">{h(row["mac_normalized"])}</span>
-          <strong>{h(row["list_name"])}</strong> {status_label(status)} {operation}</td>
-      <td class="request-detail">#{rid} · {h(row["applicant"])} · {h(row["department"])} · {h(row["purpose"] or "—")}
+          <strong>{h(row["list_name"])}</strong></td>
+      <td class="request-detail"><span>{h(row["applicant"])} · {h(row["department"])} · {h(row["purpose"] or "—")}</span>
         <time>{h(row["created_at"])}</time></td>
-      <td><button type="button" data-history>调用记录</button></td>
+      <td class="request-status">{status_label(status)}</td>
       <td class="row-actions">{actions}</td></tr>"""
 
 
 def page_scenario1_admin(data):
     active = data["active"]
     if not active:
-        return _mac_page(None, "管理审批", render_setup_redirect(), admin=True)
-    groups = {key: [] for key in _GROUPS}
-    # 存储层已按创建时间和 ID 倒序读取，分组时保留顺序。
-    for row in data["requests"]:
-        groups.get(row["status"], groups["history"]).append(_request_row(row))
-    left = f"""<div class="card" id="approvals" data-environment-id="{h(active['id'])}"
-        data-environment-version="{h(active['version'])}" data-environment-name="{h(active['name'])}">
-        <h2>管理审批</h2>
-        <p class="field-hint">添加成功不代表首次添加。撤销会从 Forescout 列表删除该 MAC，请先确认归属。</p>
-        <div class="form-result" role="status"></div>"""
-    if not data["requests"]:
-        left += '<p class="empty-requests">暂无申请记录。<a href="/demo/mac-list/request">登记第一台设备</a></p>'
-    else:
-        for key, rows in groups.items():
-            hidden = "" if rows else " hidden"
-            left += (f'<section data-group="{key}"{hidden}><h3>{_GROUPS[key]}</h3>'
-                     f'<table class="requests" aria-label="{_GROUPS[key]}">'
-                     f'<tbody>{"".join(rows)}</tbody></table></section>')
-    return _mac_page(active, "管理审批", left + "</div>", admin=True)
+        return _mac_page(None, render_setup_redirect(), admin=True)
+    rows = "".join(_request_row(row) for row in data["requests"])
+    left = f"""<div class="card" id="registrations" data-environment-name="{h(active['name'])}">
+        <h2>登记管理</h2>
+        <p class="field-hint">仅显示本环境的登记和待核对记录。删除前请确认该 MAC 可由 Demo 从原列表移除。</p>
+        <div class="form-result" role="status"></div>
+        <table class="requests" aria-label="终端登记记录"><tbody>{rows}</tbody></table>
+        <p class="empty-requests"{' hidden' if rows else ''}>暂无登记记录。<a href="/demo/mac-list/request">登记终端</a></p>
+      </div>"""
+    return _mac_page(active, left, admin=True)
 
 
 def page_security_event(data):
@@ -350,13 +279,11 @@ def _event_card(active, mapping):
                   else "未配置 DEX。可以查询终端属性，无法上报或清除。")
         hint = f'<p class="warning-box">{reason} <a href="/setup">前往初始化配置</a></p>'
     tags = []
-    for key, label, example in (("risk", "风险等级", "Demo_Risk_Level"),
-                                ("threat", "威胁类型", "Demo_Threat_Type"),
-                                ("source", "事件来源", "Demo_Event_Source")):
+    for key, label in (("risk", "风险等级"), ("threat", "威胁类型"), ("source", "事件来源")):
         tags.append(f"""<div class="form-group">
           <label for="tag-{key}">{label}{"（必填）" if key == "risk" else "（可选）"}</label>
           <input id="tag-{key}" name="{key}" value="{h(mapping.get(key))}" maxlength="128"
-                 placeholder="{example}"{" required" if key == "risk" else ""}>
+                 placeholder="{DEMO_TAGS[key]}"{" required" if key == "risk" else ""}>
         </div>""")
     return f"""<div class="card" id="security-event" data-environment="{h(active['name'])}"
         data-web="{int(bool(web))}" data-dex="{int(bool(dex))}">
@@ -370,7 +297,7 @@ def _event_card(active, mapping):
           </div>
         </div>
         <div class="form-group event-address">
-          <input id="event-address" name="address" placeholder="IPv4 地址，例如 192.0.2.100" required>
+          <input id="event-address" name="address" placeholder="IPv4 地址，例如 192.168.1.100" required>
           <button type="button" data-event="locate" hidden>定位终端</button>
         </div>
         <p id="event-location" class="field-hint" role="status"></p>
@@ -408,20 +335,38 @@ def _event_card(active, mapping):
       <div class="form-result" role="status"></div>
       <details id="event-config"{"" if mapping.get("risk") else " open"}>
         <summary>Forescout 属性配置</summary>
-        <p class="field-hint">请仅使用演示专用的单值字符串属性。可手填 Property Tag，或读取候选属性后选择。</p>
+        <p class="field-hint">仅使用演示专用的单值字符串属性。风险等级必填，其他两项可选。</p>
         <form id="event-mapping" method="post" autocomplete="off">
-          <button type="button" data-event="fields"{"" if web else " disabled"}>读取 Forescout 属性</button>
+          <button type="button" data-event="fields"{"" if web else " hidden disabled"}>重新读取属性</button>
           {"".join(tags)}
-          <button type="submit" class="btn btn-primary">保存属性配置</button>
+          <button type="submit" class="btn btn-primary">确认映射</button>
         </form>
       </details>
     </div>"""
 
 
-def page_placeholder(data, title, description, active_nav):
-    left = f"""<div class="card placeholder-page">
-      <h3>{h(title)}</h3>
-      <p>{h(description)}</p>
-      <p>即将推出...</p>
-    </div>"""
-    return render_split_page(data["active"], title, left, render_log_placeholder(), active_nav=active_nav)
+def page_host_query(data):
+    active = data["active"]
+    desc = """<header class="scenario-desc">
+      <div><h1>终端信息查询</h1>
+        <p>通过 Web API 查询告警中的 IP 或 MAC，了解终端身份、接入位置和安全风险。</p></div>
+    </header>"""
+    if not active:
+        left = render_setup_redirect()
+    elif not active.get("webapi_password_set"):
+        left = """<div class="card">
+          <p class="warning-box">请先在系统初始化中配置 Web API 账号。</p>
+          <a href="/setup" class="btn btn-primary">前往初始化配置</a></div>"""
+    else:
+        left = """<div class="card" id="host-query">
+          <form id="host-query-form" class="form-group" action="/api/scenario/host-query" method="post" autocomplete="off">
+            <input id="host-address" name="address" aria-label="IP 或 MAC 地址"
+                   placeholder="请输入 IP 或 MAC 地址，例如 192.168.1.100" maxlength="64" required>
+            <button type="submit" class="btn btn-primary">查询</button>
+          </form>
+          <div class="form-result" role="status"></div>
+          <div id="host-result"></div>
+        </div>"""
+    guide = render_log_placeholder("查询单台终端",
+        "查询后可在这里查看 Web API 登录、终端查询请求和返回的 JSON。")
+    return render_split_page(active, "终端信息查询", left, guide, scenario_desc=desc, active_nav="host-query")

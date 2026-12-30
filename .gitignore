@@ -38,6 +38,7 @@ __pycache__/
 *.zip
 *.tar.gz
 /docs/superpowers/
+/docs/references/
 /docs/*.pdf
 /docs/*_plugin.md
 /docs/external_api_reference.md

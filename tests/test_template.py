@@ -1,11 +1,13 @@
 """用展示数据验证 HTML，页面不会自行连接数据库。"""
 from pathlib import Path
 import sys
+import re
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fsc_web_demo import __version__
 from fsc_web_demo.template import render_setup_redirect
-from fsc_web_demo.views import page_setup, page_scenario1_request, page_scenario1_admin
+from fsc_web_demo.views import (page_setup, page_scenario1_request, page_scenario1_admin,
+                                page_security_event, page_host_query)
 
 
 def sample(**values):
@@ -18,12 +20,32 @@ def sample(**values):
     return dict(active=env, environments=[env], requests=[])
 
 
+def test_host_query_requires_only_web_api():
+    for data in (dict(active=None), sample()):
+        html = page_host_query(data)
+        assert 'href="/setup"' in html and 'id="host-address"' not in html
+    web = sample(webapi_password_set=True, webapi_username="hidden-web",
+                 dexapi_password_set=False, name='QA <lab>')
+    html = page_host_query(web)
+    assert 'aria-current="page">终端信息查询' in html and 'QA &lt;lab&gt;' in html
+    assert 'action="/api/scenario/host-query"' in html and html.count("<input ") == 1
+    assert 'name="address"' in html and "192.168.1.100" in html and ">查询</button>" in html
+    assert "hidden-web" not in html and 'id="host-result"' in html and 'id="log-panel"' in html
+    for view in (page_setup, page_security_event, page_scenario1_request, page_scenario1_admin):
+        assert 'href="/demo/host-query">终端信息查询' in view(web)
+
+
 def test_dex_only_and_fixed_lists():
     html = page_scenario1_request(sample())
     assert "测试 A" in html
-    assert 'action="/api/scenario/mac-list/submit"' in html
+    assert 'action="/api/scenario/mac-list/register"' in html
     assert 'name="active_id" value="4"' in html and 'name="active_version" value="8"' in html
-    assert "disabled>提交申请" not in html and "暂未开放" not in html
+    assert ">提交登记</button>" in html and "暂未开放" not in html
+    assert "终端登记" in html and "登记管理" in html and "审批" not in html
+    assert html.index('name="mac"') < html.index('name="list_name"') < html.index('name="applicant"')
+    assert re.findall(r'<(?:input|select)[^>]* name="([^"]+)"[^>]* required', html) == ["mac", "list_name"]
+    for name, default in (("applicant", "演示用户"), ("department", "IT"), ("purpose", "Demo测试")):
+        assert f'name="{name}" placeholder="{default}"' in html
     for name in ("Demo-Employee", "Demo-Supplier", "Demo-IoT", "Demo-Exception"):
         assert f'<option value="{name}">' in html
     assert "demo_list_names" not in page_setup(sample())
@@ -50,35 +72,26 @@ def test_new_environment_is_blank_and_carries_context():
     assert 'data-action="/setup/delete"' in html and 'data-confirm="确定删除' in html
 
 
-def test_connection_tests_and_detail_setting():
+def test_connection_tests_only_show_live_controls():
     data = sample()
+    data["save_details"] = True
     for new in (True, False):
         html = page_setup(data, new=new)
         assert html.count('data-action="/api/setup/test-webapi"') == 1
         assert html.count('data-action="/api/setup/test-dexfsapi"') == 1
-        assert 'disabled>测试' not in html and '零目标' in html
-        assert 'name="save_details" value="yes"' in html
-        assert 'name="save_details" value="yes" checked' not in html
-    data["save_details"] = True
-    assert 'name="save_details" value="yes" checked' in page_setup(data)
+        assert 'disabled>测试' not in html
+        assert "自动检查四个演示列表" in html and "测试 MAC" in html and "触发策略" in html
+        for removed in ('name="description"', 'type="checkbox"', "save_details", "check_lists", "测试历史", "7 天", "list-checks"):
+            assert removed not in html
 
 
-def test_list_check_is_optional_and_scoped():
+def test_old_list_results_do_not_disable_requests():
     data = sample()
-    data["list_checks"] = {"Demo-Supplier": "missing", "Demo-IoT": "denied",
-                           "Demo-Employee": "available", "Demo-Exception": "review"}
-    html = page_setup(data)
-    assert 'name="check_lists" value="yes">' in html
-    assert "同时检查四个演示列表" in html and "真实增删" in html and "触发策略" in html
-    assert all(label in html for label in ("可用", "无权限", "缺失", "需核对", "供应商设备登记"))
-    new = page_setup(data, new=True)
-    assert 'name="check_lists" value="yes" disabled>' in new and "Demo-Supplier" not in new
+    data["list_checks"] = {"Demo-Supplier": "missing", "Demo-IoT": "denied"}
     request = page_scenario1_request(data)
-    assert '<option value="Demo-Supplier" disabled>' in request
-    assert "供应商设备登记" in request and "请在 Forescout" in request
-    assert "未检查" in page_scenario1_request(sample())
-    for name in ("Demo-Employee", "Demo-IoT", "Demo-Exception"):
-        assert f'<option value="{name}">' in request
+    assert "未检查" not in request and "缺失" not in request
+    for name in ("Demo-Employee", "Demo-Supplier", "Demo-IoT", "Demo-Exception"):
+        assert f'<option value="{name}">{name}</option>' in request
 
 
 def test_cleanup_keeps_original_target_and_escapes_values():
@@ -91,17 +104,12 @@ def test_cleanup_keeps_original_target_and_escapes_values():
     assert "020000000001" not in page_setup(data, new=True)
 
 
-def test_certificate_controls_are_scoped():
+def test_setup_never_exposes_certificate_controls():
     pin = "ab" * 32
     data = sample(cert_fingerprint=pin)
-    new = page_setup(data, new=True)
-    assert "/certificate/inspect" in new and "SHA-256" in new
-    assert "/certificate/trust" not in new and "/certificate/clear" not in new
-    assert pin not in new and "a.invalid" not in new
-    saved = page_setup(data)
-    assert pin in saved and "/certificate/clear" in saved
-    assert "/certificate/trust" in saved and 'id="trust-cert" hidden' in saved
-    assert "/certificate/clear" not in page_setup(sample())
+    for new in (True, False):
+        html = page_setup(data, new=new)
+        assert all(token not in html for token in (pin, "/certificate/", "SHA-256", "指纹"))
 
 
 def test_protected_environments():
@@ -130,29 +138,32 @@ def test_setup_redirect_is_fragment_not_full_document():
     assert "未配置 DEX" in page_scenario1_request(web)
 
 
-def test_group_requests_by_status():
+def test_registration_management_only_shows_live_rows():
     data = sample()
-    assert "<h3>" not in page_scenario1_admin(data)
-    for rid, status in enumerate(("unknown", "pending", "approved", "processing", "pending"), 1):
-        data["requests"].insert(0, dict(id=rid, environment_id=4, applicant=f"申请人{rid}",
+    assert '<p class="empty-requests">暂无登记记录' in page_scenario1_admin(data)
+    for rid, status in enumerate(("unknown", "pending", "approved", "processing", "rejected", "revoked", "api_failed"), 1):
+        data["requests"].insert(0, dict(id=rid, environment_id=4, applicant=f"用户{rid}",
             department="研发", mac_normalized="020000000001", list_name="Demo-IoT",
-            status=status, current_action="approve", confirmation_id=9, purpose="<展示>", created_at="2026-01-01"))
+            status=status, current_action="approve" if status in ("processing", "unknown") else None,
+            confirmation_id=9, purpose="<展示>", created_at="2026-01-01"))
     html = page_scenario1_admin(data)
-    headings = [html.index(f"<h3>{name}</h3>") for name in ("待审批", "处理中", "需要确认", "历史记录")]
-    assert headings == sorted(headings)
-    assert html.index("申请人5") < html.index("申请人2") < headings[1]
-    assert "&lt;展示&gt;" in html
-    assert 'data-environment-id="4"' in html and 'data-environment-version="8"' in html
-    for action in ("2/approve", "2/reject", "3/revoke", "4/status", "1/confirm"):
+    assert html.count('data-rid=') == 3 and html.index("用户4") < html.index("用户3") < html.index("用户1")
+    assert '<p class="empty-requests" hidden>' in html and "&lt;展示&gt;" in html
+    for action in ("3/revoke", "4/status", "1/confirm"):
         assert f'data-action="/api/scenario/mac-list/{action}"' in html
-    assert " disabled>" not in html and "确认执行结果" in html
+    assert "已登记" in html and html.count(">删除</button>") == 1
     assert 'data-decision="present"' in html and 'data-decision="absent"' in html
     assert "4/confirm" not in html and "1/revoke" not in html
-    assert html.count('data-preview="approve"') == 2
-    assert html.count('data-preview="revoke"') == 1
-    assert html.count("data-history") == len(data["requests"])
-    assert "预览批准" in html and "预览撤销" in html
+    for removed in ("审批", "批准", "历史记录", "data-history", "data-preview", "/approve", "/reject"):
+        assert removed not in html
     assert "已放行" not in html and "已隔离" not in html
+
+
+def test_example_addresses_in_setup_and_event():
+    data = sample()
+    assert 'placeholder="192.168.1.10 或域名"' in page_setup(data, new=True)
+    assert 'placeholder="IPv4 地址，例如 192.168.1.100"' in page_security_event(data)
+    assert 'value="a.invalid"' in page_setup(data)
 
 
 def test_walkthrough_and_preview_controls():
@@ -166,7 +177,7 @@ def test_walkthrough_and_preview_controls():
         if render != page_setup:
             assert "MAB" in html and "策略" in html and "预登记" in html
     setup = page_setup(data)
-    assert "7 天" in setup and "测试历史" in setup
+    assert "data-history" not in setup
     no_env = page_setup(dict(active=None, environments=[], requests=[]))
     assert '<body data-environment-id="0" data-environment-version="0">' in no_env
     assert "data-history" not in no_env

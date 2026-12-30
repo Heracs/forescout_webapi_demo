@@ -32,6 +32,42 @@ def host(ip=IP):
     return response(json.dumps({"host": dict(ip=ip, mac=MAC, fields=values)}).encode())
 
 
+def catalog(*tags):
+    fields = [dict(name="fsapi_" + tag, label=label, type="string") for tag, label in tags]
+    return response(json.dumps(dict(hostFields=fields)).encode())
+
+
+def test_event_auto_maps_standard_tags_once_without_dex_writes():
+    fields = catalog(*[(tag, key) for key, tag in MAPPING.items()], ("Other", "Demo Risk Level"))
+    with database(), transport(response(TOKEN), fields, response(TOKEN), fields) as send:
+        post("/setup/save", urlencode(environment()).encode())
+        result = event("fields", {"auto": "yes"}, version=1)
+        assert result["data"]["mapping"] == MAPPING and result["data"]["version"] == 2
+        assert actions.page_data()["mapping"] == MAPPING
+        assert event("preview-update", EVENT)["success"]
+        assert "mapping" not in event("fields", {"auto": "yes"})["data"]
+        assert [c.args[2] for c in send.call_args_list] == ["/api/login", "/api/hostfields"] * 2
+
+
+def test_event_partial_and_ambiguous_matches_need_confirmation():
+    fields = catalog(("CustomRisk", "Demo Risk Level"), ("First", "Demo Threat Type"),
+                     ("Second", "Demo Threat Type"), (MAPPING["source"], "Source"))
+    with database(), transport(response(TOKEN), fields):
+        post("/setup/save", urlencode(environment()).encode())
+        info = event("fields", {"auto": "yes"}, version=1)["data"]
+        assert info["suggested"] == dict(risk="CustomRisk", source=MAPPING["source"])
+        assert "mapping" not in info and not actions.page_data()["mapping"]
+        assert event("mapping", info["suggested"], version=1)["success"]
+
+
+def test_event_auto_preserves_custom_mapping():
+    with database(), transport(response(TOKEN), catalog(*[(t, t) for t in MAPPING.values()])):
+        custom = dict(MAPPING, risk="LocalRisk")
+        setup(custom)
+        assert "mapping" not in event("fields", {"auto": "yes"})["data"]
+        assert actions.page_data()["mapping"] == custom
+
+
 def test_event_page_and_mapping_lifecycle():
     with database(), transport() as send:
         assert "未完成初始化配置" in request(PAGE, method="GET")[2].decode()
@@ -57,6 +93,21 @@ def test_event_page_and_mapping_lifecycle():
         post("/setup/delete", urlencode(delete).encode())
         with storage.connection() as db:
             assert not db.execute("SELECT 1 FROM settings WHERE value LIKE '%Demo_Risk_Level%'").fetchone()
+        send.assert_not_called()
+
+
+def test_mapping_follows_dex_account_not_login_or_environment_name():
+    with database(), transport() as send:
+        setup(dict(MAPPING, risk="OldRisk"))
+        change = dict(environment("改名", 1, 2), environment_id=1, version=2,
+                      dexapi_username="another-user", dexapi_password="another-password")
+        post("/setup/save", urlencode(change).encode())
+        assert actions.page_data()["mapping"]["risk"] == "OldRisk"
+        change.update(active_version=3, version=3, dexapi_account="another-account")
+        post("/setup/save", urlencode(change).encode())
+        assert not actions.page_data()["mapping"]
+        event("preview-update", EVENT, 400, version=4)
+        event("clear", dict(TARGET, confirm="yes"), 400, version=4)
         send.assert_not_called()
 
 
@@ -94,13 +145,17 @@ def test_event_web_only_can_read_but_not_write():
 
 def test_event_preview_update_and_clear():
     with database(), transport(UPDATED, DELETED, DELETED, DELETED) as send:
-        setup(save_details="yes")
+        setup()
         previews = [event("preview-update", EVENT), event("preview-clear", TARGET)]
         send.assert_not_called()
         for preview, action, form in zip(previews, ("update", "clear"), (EVENT, TARGET)):
             result = event(action, dict(form, confirm="yes"))
             assert result["success"] and preview["data"]["preview"]
             assert [c["request"] for c in preview["api_calls"]] == [c["request"] for c in result["api_calls"]]
+            for call in result["api_calls"]:
+                assert call["fsapi_code"] == "FSAPI_OK"
+                shared = call["copy_request"] + call["copy_response"]
+                assert not any(s in shared for s in (IP, "sample-dex", EVENT["threat"], *MAPPING.values()))
         assert send.call_count == 4
         xml = [ET.fromstring(c.args[4]) for c in send.call_args_list]
         assert {p.get("NAME"): p.findtext("VALUE") for p in xml[0].findall(".//PROPERTY")} == {
@@ -108,10 +163,7 @@ def test_event_preview_update_and_clear():
         assert [[p.get("NAME") for p in tx.findall(".//PROPERTY")] for tx in xml[1:]] == [
             [tag] for tag in MAPPING.values()]
         with storage.connection() as db:
-            logs = db.execute("SELECT summary,details FROM api_logs").fetchall()
-            archived = str([tuple(row) for row in logs])
-            assert "FSAPI_OK" in archived
-            assert not any(s in archived for s in (IP, "sample-dex", EVENT["threat"], *MAPPING.values()))
+            assert not db.execute("SELECT 1 FROM api_logs").fetchone()
 
 
 def test_event_clear_stops_on_partial_failure():

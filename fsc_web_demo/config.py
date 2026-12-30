@@ -12,6 +12,7 @@ DB_PATH = os.path.join(DB_DIR, "demo.sqlite3")
 
 # 各演示环境使用相同的四个专用 Property List。
 DEMO_LISTS = ("Demo-Employee", "Demo-Supplier", "Demo-IoT", "Demo-Exception")
+DEMO_TAGS = {"risk": "Demo_Risk_Level", "threat": "Demo_Threat_Type", "source": "Demo_Event_Source"}
 
 # 对外 HTTPS，时间单位为秒，长度单位为字节。
 LOGIN_TIMEOUT = 10

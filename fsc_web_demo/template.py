@@ -20,6 +20,7 @@ def _navbar(environment, active: str = "") -> str:
         ("系统初始化", "/setup", "setup"),
         ("MAC 准入登记", "/demo/mac-list/request", "mac-list"),
         ("安全事件联动", "/demo/security-event", "security-event"),
+        ("终端信息查询", "/demo/host-query", "host-query"),
     ]
 
     links_parts = []
@@ -44,10 +45,8 @@ def _navbar(environment, active: str = "") -> str:
 def render_split_page(environment, title: str, left_body: str, right_body: str = "",
                       scenario_desc: str = "", sub_tabs: str = "",
                       active_nav: str = "") -> str:
-    """业务和接口同屏，显示、预览及历史共用当前环境。"""
+    """业务和接口同屏，显示和预览共用当前环境。"""
     current = environment or {}
-    history = ('<button type="button" data-history>测试历史</button>'
-               if active_nav == "setup" and environment else "")
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -66,7 +65,6 @@ def render_split_page(environment, title: str, left_body: str, right_body: str =
     <aside class="split-right" id="inspector" aria-label="API 调用过程">
       <div class="panel-toolbar">
         <h2>API 调用过程</h2>
-        {history}
         <button type="button" id="expand-panel" aria-controls="log-panel" aria-expanded="false">放大</button>
       </div>
       <div id="log-panel" class="log-panel" aria-live="polite">{right_body}</div>
@@ -114,24 +112,10 @@ def render_setup_redirect() -> str:
 
 
 def status_label(status: str) -> str:
-    labels = {"pending": "待审批", "processing": "处理中", "unknown": "结果未知",
-              "approved": "已批准", "rejected": "已拒绝", "revoked": "已撤销", "api_failed": "添加失败"}
+    labels = {"processing": "处理中", "unknown": "结果未知", "approved": "已登记"}
     cls = f"status-{status}" if status in labels else ""
     return f'<span class="{h(cls)}">{h(labels.get(status, status))}</span>'
 
 
-LIST_SCENES = {"Demo-Employee": "员工设备登记", "Demo-Supplier": "供应商设备登记",
-               "Demo-IoT": "IoT、打印机等设备登记", "Demo-Exception": "例外准入登记"}
-LIST_STATUS = {"available": "可用", "missing": "缺失", "denied": "无权限", "review": "需核对",
-               "exists": "成员已存在，未删除", "failed": "检查失败", "unchecked": "未检查"}
-
-
-def list_options(checks=None) -> str:
-    checks = checks or {}
-    options = []
-    for name in DEMO_LISTS:
-        status = checks.get(name, "unchecked")
-        disabled = " disabled" if status == "missing" else ""
-        label = LIST_STATUS.get(status, "未检查")
-        options.append(f'<option value="{h(name)}"{disabled}>{h(name)} · {label}</option>')
-    return "\n".join(options)
+def list_options() -> str:
+    return "\n".join(f'<option value="{h(name)}">{h(name)}</option>' for name in DEMO_LISTS)

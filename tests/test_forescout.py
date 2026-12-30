@@ -219,24 +219,8 @@ def test_webapi_field_names_and_safe_copy():
     assert fields["fields"][:2] == ["ip", "os_name"] and len(fields["fields"]) == len(values)
     assert json.loads(fields["response"])["hostFields"][1] == {"name": "os_name"}
     for marker in values[2:]:
-        assert marker not in fields["copy_response"] and marker not in actions._log_details([fields])
+        assert marker not in fields["copy_response"]
     assert quote_plus(PASSWORD) not in str(result)
-
-
-def test_webapi_persisted_calls_use_same_filtered_copies():
-    with mac_demo(details=True) as (ctx, _), transport(
-            reply(TOKEN), reply(b'{"hostFields":[{"name":"example_name"}]}')):
-        calls = forescout.test_webapi(*WEB)["api_calls"]
-        with storage.connection(write=True) as db:
-            storage.record_test(db, 1, 1, "webapi", "成功", "success", actions._log_details(calls))
-        log, = actions.history(ctx)["data"]["logs"]
-        restored = actions.history_detail(ctx, log["id"])
-        check_safe(restored)
-        assert "example_name" not in str(restored)
-        login, fields = restored["api_calls"]
-        assert login["request"] == login["copy_request"] == calls[0]["copy_request"]
-        assert fields["response"] == fields["copy_response"] == calls[1]["copy_response"]
-        assert json.loads(fields["response"]) == {"field_count": 1}
 
 
 def test_bounded_field_preview_and_non_unicode_text():
@@ -298,24 +282,18 @@ def test_webapi_login_success_but_fields_fail():
         check_safe(result)
 
 
-def test_webapi_lookup_mac():
-    host = b'{"host":{"mac":"02:00:00:AB:CD:EF","ip":"192.0.2.5"}}'
-    missing = b'{"message":"Unable to find endpoint with MAC address \'020000abcdef\'"}'
-    for response, matched in ((reply(host), True), (reply(missing, 404), False),
-                              (reply(b"Not found", 404), None), (reply(b"{}", 403), None),
-                              (reply(b"{}", 401), None), (reply(b"{"), None),
-                              (reply(b'{"host":{"mac":"020000000000"}}'), None),
-                              (reply(b"", None, error="请求超时"), None)):
-        with transport(response) as send:
-            result = forescout.webapi_lookup_mac(SERVER, TOKEN.decode(), MAC)
-        send.assert_called_once()
-        assert send.call_args.args[2].split("?")[0] == "/api/hosts/mac/" + MAC
-        assert result["data"].get("matched") is matched
-        assert result["success"] == (matched is True)
+def test_host_lookup_only_reports_matching_missing_endpoint():
+    for message, missing in (
+            ("Unable to find endpoint with MAC address '02:00:00:AB:CD:EF'", True),
+            ("Unable to find endpoint with MAC address '020000000000'", False),
+            ("Unable to find endpoint with IP address '192.168.1.100'", False),
+            ("Not Found", False), (None, False)):
+        with transport(reply(TOKEN), reply(json.dumps({"message": message}).encode(), 404)):
+            result = forescout.webapi_host(*WEB, "mac", MAC)
+        assert not result["success"]
+        assert ("未找到" in result["message"]) == missing
+        assert ("HTTP 404" in result["message"]) != missing
         check_safe(result)
-    with transport(reply(TOKEN), reply(b'{"hostFields":[{"name":"ip"}]}'), reply(missing, 404)):
-        result = forescout.test_webapi(*WEB, mac=MAC)
-    assert result["success"] and result["data"]["lookup"]["matched"] is False
 
 
 def test_dex_field_candidates_use_only_unique_string_tags():
@@ -332,14 +310,14 @@ def test_dex_field_candidates_use_only_unique_string_tags():
         dict(name=risk["name"], label=risk["label"], tag="Demo_Risk_Level")]
     assert send.call_count == 2 and send.call_args.args[2] == "/api/hostfields"
     assert send.call_args.args[-1] == PIN
-    assert "Demo" not in actions._log_details(result["api_calls"])
+    assert json.loads(result["api_calls"][1]["copy_response"]) == {"field_count": 1}
     for items in ([], [{"name": "ip"}]):
         with transport(reply(TOKEN), reply(json.dumps({"hostFields": items}).encode())):
             result = forescout.webapi_dex_fields(*WEB)
         assert result["success"] and result["data"]["properties"] == []
 
 
-def test_host_lookup_ip_and_mac_selected_fields_and_safe_history():
+def test_host_lookup_ip_and_mac_selected_fields_and_safe_copy():
     ip = "192.0.2.5"
     fields = {"fsapi_Risk": {"timestamp": 123456, "value": "HIGH", "extra": PASSWORD},
               "fsapi_Event": {"value": "C2 通信"}, "other": {"value": TOKEN.decode()}}
@@ -415,8 +393,12 @@ def test_host_query_failure_or_wrong_structure():
     send.assert_called_once()
 
 
+ADDED = reply(xml("Successfully added values to the [1] lists."))
+DELETED = reply(xml("Successfully deleted values from the [1] lists."))
+
+
 @contextmanager
-def mac_demo(details=False):
+def mac_demo():
     with tempfile.TemporaryDirectory() as tmp, patch.multiple(
             config, DB_DIR=tmp, DB_PATH=Path(tmp) / "demo.sqlite3"):
         storage.init_db()
@@ -425,68 +407,41 @@ def mac_demo(details=False):
                 dexapi_account=ACCOUNT, dexapi_username=USER,
                 dexapi_password=security.obfuscate(PASSWORD), cert_fingerprint=PIN))
             storage.set_active(db, env_id)
-            storage.set_save_details(db, details)
         form = dict(active_id=str(env_id), active_version="1", applicant=" 张三 ", department=" IT ",
                     list_name=LIST, mac="02:00:00:AB:CD:EF", purpose="  ")
-        rid = actions.submit_request(form)["data"]["rid"]
-        yield form, rid
+        yield form
+
+
+def request_logs(rid):
+    with storage.connection() as db:
+        return storage.get_logs(db, storage.active_id(db), rid)
 
 
 def test_mac_demo_dex_only():
-    with mac_demo() as (context, rid), transport(
-            reply(xml("Added to [1] lists.")), reply(xml("Deleted from [1] lists."))) as send:
-        for verb, status in (("approve", "approved"), ("revoke", "revoked")):
-            result = actions.process_request(context, rid, verb, {})
+    markers = [MAC, "192.0.2.33", "private.invalid", "<b>unsafe</b>"]
+    with mac_demo() as context, transport(reply(xml("Added " + " ".join(markers))), DELETED) as send:
+        added = actions.submit_request(context)
+        rid = added["data"]["rid"]
+        assert added["success"] and added["data"]["status"] == "approved"
+        assert send.call_count == 1
+        removed = actions.process_request(context, rid, "revoke", {})
+        assert removed["success"] and removed["data"]["status"] == "revoked"
+        assert send.call_count == 2
+        for result, sent, verb in zip((added, removed), send.call_args_list,
+                                      ("add_list_values", "delete_list_values")):
             check_safe(result)
-            assert result["success"] and result["data"]["status"] == status
             row = result["data"]["request"]
             assert row["applicant"] == "张三" and row["department"] == "IT"
             assert row["purpose"] == "Demo测试" and row["current_action"] is None
-        assert send.call_count == 2
-        for sent, verb in zip(send.call_args_list, ("add_list_values", "delete_list_values")):
             assert sent.args[:3] == (SERVER, "POST", forescout.DEX_PATH)
             assert sent.args[3]["Authorization"] == "Basic " + AUTH
-            assert sent.args[4].decode() == forescout._build_fsapi_list_payload(verb, LIST, MAC)
             assert sent.args[6] == PIN
-        assert actions.submit_request(context)["data"]["rid"] != rid
-
-
-def test_mac_preview_state_and_safe_history():
-    markers = [MAC, "192.0.2.33", "private.invalid", "<b>unsafe</b>"]
-    with mac_demo(details=True) as (ctx, rid), transport(
-            reply(xml("Added " + " ".join(markers))), reply(xml("Deleted from [1] lists."))) as send:
-        for n, verb in enumerate(("approve", "revoke")):
-            before = actions.request_status(ctx, rid)
-            with patch.object(actions, "deobfuscate") as decode:
-                preview = actions.preview(ctx, verb, rid)
-                decode.assert_not_called()
-            assert actions.request_status(ctx, rid) == before
-            assert len(actions.request_logs(rid)) == n and send.call_count == n
-            call, = preview["api_calls"]
+            call, = result["api_calls"]
+            assert call["request"] == sent.args[4].decode() == forescout._build_fsapi_list_payload(verb, LIST, MAC)
             assert MAC in call["request"] and MAC not in call["copy_request"]
-            assert call["request_headers"] == {"Content-Type": "application/xml"}
-            real = actions.process_request(ctx, rid, verb, {})["api_calls"][0]
-            assert call["request"] == real["request"] == send.call_args.args[4].decode()
-            with unittest.TestCase().assertRaises(actions.ActionError):
-                actions.preview(ctx, verb, rid)
-            entry = actions.history(ctx, rid)["data"]["logs"][0]
-            assert entry["detail_state"] == "available" and "details" not in entry
-            old = actions.history_detail(ctx, entry["id"])
-            assert old["api_calls"][0]["request"] == real["copy_request"]
-            assert "FSAPI_OK" in old["api_calls"][0]["response"]
+            assert "FSAPI_OK" in call["copy_response"]
             for marker in markers:
-                assert marker not in str(old) and marker not in real["copy_response"]
-        assert send.call_count == 2
-
-
-def test_mac_demo_reject_before_approve():
-    with mac_demo() as (context, rid), transport() as send:
-        result = actions.process_request(context, rid, "reject", {})
-        assert result["data"]["status"] == "rejected" and "未调用 Forescout API" in result["message"]
-        with unittest.TestCase().assertRaises(actions.ActionError) as error:
-            actions.process_request(context, rid, "approve", {})
-        assert error.exception.data == result["data"]
-        send.assert_not_called()
+                assert marker not in str(request_logs(rid)) and marker not in call["copy_response"]
 
 
 def test_mac_demo_write_in_progress():
@@ -497,20 +452,23 @@ def test_mac_demo_write_in_progress():
         assert release.wait(5)
         return reply(xml("Done"))
 
-    with mac_demo() as (context, rid), patch.object(security, "https_request", side_effect=waiting) as send:
+    with mac_demo() as context, patch.object(security, "https_request", side_effect=waiting) as send:
         for verb, target in (("approve", "approved"), ("revoke", "revoked")):
             entered.clear()
             release.clear()
             with ThreadPoolExecutor(1) as pool:
-                result = pool.submit(actions.process_request, context, rid, verb, {})
+                result = (pool.submit(actions.submit_request, context) if verb == "approve" else
+                          pool.submit(actions.process_request, context, rid, verb, {}))
                 try:
                     assert entered.wait(5)
+                    with storage.connection(write=True) as db:
+                        row, = storage.get_requests(db, 1)
+                        rid = row["id"]
                     state = actions.request_status(context, rid)["data"]
                     assert state["status"] == "processing" and state["request"]["current_action"] == verb
-                    for other in (verb, "reject"):
-                        with unittest.TestCase().assertRaises(actions.ActionError) as error:
-                            actions.process_request(context, rid, other, {})
-                        assert error.exception.status == 409 and error.exception.data == state
+                    with unittest.TestCase().assertRaises(actions.ActionError) as error:
+                        actions.process_request(context, rid, "revoke", {})
+                    assert error.exception.status == 409 and error.exception.data == state
                     with unittest.TestCase().assertRaises(actions.ActionError):
                         actions.submit_request(dict(context, mac=MAC))
                     with unittest.TestCase().assertRaises(actions.ActionError) as busy:
@@ -524,10 +482,11 @@ def test_mac_demo_write_in_progress():
 
 def test_mac_demo_already_present():
     for code in ("FSAPI_OK", "FSAPI_BAD_REQUEST_DATA"):
-        with mac_demo() as (context, rid), transport(reply(xml("Value already exists", code))) as send:
-            result = actions.process_request(context, rid, "approve", {})
+        with mac_demo() as context, transport(reply(xml("Value already exists", code))) as send:
+            result = actions.submit_request(context)
+            rid = result["data"]["rid"]
             assert not result["success"] and result["data"]["status"] == "api_failed"
-            assert "已存在" in result["message"] and "已存在" in actions.request_logs(rid)[0]["summary"]
+            assert "已存在" in result["message"] and "已存在" in request_logs(rid)[0]["summary"]
             with unittest.TestCase().assertRaises(actions.ActionError):
                 actions.process_request(context, rid, "revoke", {})
             send.assert_called_once()
@@ -535,27 +494,35 @@ def test_mac_demo_already_present():
 
 def test_mac_demo_not_sent_and_denied():
     unsent = reply(b"", None, sent=False, error="证书未信任")
-    with mac_demo() as (context, rid), transport(
+    with mac_demo() as context, transport(
             unsent, reply(xml("Done")), unsent, reply(b"", 403)) as send:
-        for verb, status, outcome in (("approve", "pending", "not_executed"),
+        for verb, status, outcome in (("approve", "api_failed", "not_executed"),
                                       ("approve", "approved", "success"),
                                       ("revoke", "approved", "not_executed"),
                                       ("revoke", "approved", "failed")):
-            result = actions.process_request(context, rid, verb, {})
+            if verb == "approve":
+                result = actions.submit_request(context)
+                rid = result["data"]["rid"]
+            else:
+                result = actions.process_request(context, rid, "revoke", {})
             assert result["success"] == (outcome == "success") and result["data"]["status"] == status
-            assert actions.request_logs(rid)[0]["result"] == outcome
+            assert request_logs(rid)[0]["result"] == outcome
         assert send.call_count == 4
 
 
 def test_mac_demo_lost_receipt_and_confirmation():
     timeout = reply(b"", None, error="请求超时")
-    with mac_demo() as (context, rid), transport(timeout, timeout, reply(b"<"), timeout) as send:
+    with mac_demo() as context, transport(timeout, timeout, reply(b"<"), timeout) as send:
         previous = {}
         for action, decision, status in (("approve", "present", "approved"),
                                          ("revoke", "present", "approved"),
                                          ("revoke", "absent", "revoked"),
                                          ("approve", "absent", "api_failed")):
-            result = actions.process_request(context, rid, action, {})
+            if action == "approve":
+                result = actions.submit_request(context)
+                rid = result["data"]["rid"]
+            else:
+                result = actions.process_request(context, rid, "revoke", {})
             assert not result["success"] and result["data"]["status"] == "unknown"
             with unittest.TestCase().assertRaises(actions.ActionError):
                 actions.submit_request(context)
@@ -572,113 +539,63 @@ def test_mac_demo_lost_receipt_and_confirmation():
             checked = actions.process_request(context, rid, "confirm", form)
             assert checked["success"] and checked["data"]["status"] == status
             assert "未调用 Forescout API" in checked["message"]
-            assert not checked["api_calls"] and actions.request_logs(rid)[0]["action"] == "confirm"
-            if status == "revoked":
-                rid = actions.submit_request(context)["data"]["rid"]
+            assert not checked["api_calls"] and request_logs(rid)[0]["action"] == "confirm"
         assert send.call_count == 4
 
 
 def test_mac_demo_local_save_failure_never_resends():
     original = storage.log_request
     for persistent in (False, True):
-        with mac_demo() as (context, rid), transport(reply(xml("Done"))) as send:
+        with mac_demo() as context, transport(reply(xml("Done"))) as send:
             def failing(*args):
                 if persistent or args[4] == "success":
                     raise sqlite3.OperationalError("模拟日志写入失败")
                 original(*args)
 
             with patch.object(storage, "log_request", side_effect=failing):
-                result = actions.process_request(context, rid, "approve", {})
+                result = actions.submit_request(context)
+            rid = result["data"]["rid"]
             state = "processing" if persistent else "unknown"
             assert not result["success"] and result["data"]["status"] == state
             assert result["api_calls"][0]["outcome"] == "success"
             assert actions.request_status(context, rid)["data"]["status"] == state
-            assert [log["result"] for log in actions.request_logs(rid)] == ([] if persistent else ["unknown"])
+            assert [log["result"] for log in request_logs(rid)] == ([] if persistent else ["unknown"])
             with unittest.TestCase().assertRaises(actions.ActionError):
-                actions.process_request(context, rid, "approve", {})
+                actions.submit_request(context)
             send.assert_called_once()
-
-
-def test_mac_demo_log_details():
-    for enabled in (True, False):
-        with mac_demo(enabled) as (context, rid), transport(reply(xml("Added " + MAC))):
-            result = actions.process_request(context, rid, "approve", {})
-            assert MAC in result["api_calls"][0]["request"] and MAC in result["api_calls"][0]["response"]
-            with storage.connection() as db:
-                details, summary = db.execute("SELECT details, summary FROM api_logs").fetchone()
-            assert bool(details) == enabled and MAC not in summary
-            if enabled:
-                assert MAC not in details and "FSAPI_OK" in details and "add_list_values" in details
-
-
-ADDED = reply(xml("Successfully added values to the [1] lists."))
-DELETED = reply(xml("Successfully deleted values from the [1] lists."))
 
 
 def check_form(**overrides):
     form = dict(active_id="1", active_version="1", environment_id="1", version="1",
                 server=SERVER, dexapi_account=ACCOUNT, dexapi_username=USER,
-                dexapi_password="", check_lists="yes")
+                dexapi_password="")
     form.update(overrides)
     return form
 
 
-def begin_checks():
-    result = actions.test_connection("dexapi", check_form())
-    assert result["success"] and result["data"]["lists"] == list(config.DEMO_LISTS)
-    return dict(active_id="1", active_version="1", check_id=result["data"]["check_id"], list_name=LIST)
-
-
-def test_list_checks_require_current_saved_auth_and_order():
-    with mac_demo(), transport(reply(xml()), reply(xml()), reply(b"", 401), reply(xml()),
-                               reply(xml()), ADDED, DELETED) as send:
-        for fields in (check_form(check_lists=""), check_form(dexapi_password="changed"), check_form()):
-            data = actions.test_connection("dexapi", fields)["data"]
-            assert not data.get("check_id")
-            if fields["check_lists"]:
-                assert data["check_notice"]
-        old, step = begin_checks(), begin_checks()
-        for bad in (old, dict(step, list_name=config.DEMO_LISTS[1]), dict(step, active_version="2"),
-                    dict(step, mac=MAC), dict(step, server="other.invalid")):
-            with unittest.TestCase().assertRaises(actions.ActionError):
-                actions.check_list(bad)
-        assert send.call_count == 5 and all(b"<LIST " not in x.args[4] for x in send.call_args_list)
-        assert actions.check_list(step)["data"]["status"] == "available"
-        with unittest.TestCase().assertRaises(actions.ActionError):
-            actions.check_list(step)
-        with patch.object(actions.time, "monotonic", return_value=float("inf")), \
-                unittest.TestCase().assertRaises(actions.ActionError):
-            actions.check_list(dict(step, list_name=config.DEMO_LISTS[1]))
-        assert send.call_count == 7
-
-
-def test_list_checks_match_targets_and_clear_pending():
-    with mac_demo(details=True), transport(reply(xml()), *([ADDED, DELETED] * 4)) as send:
-        step = begin_checks()
-        macs = set()
-        for name in config.DEMO_LISTS:
-            result = actions.check_list(dict(step, list_name=name))
+def test_list_checks_use_unsaved_credentials_without_touching_active_environment():
+    # 新建或修改表单均使用本次输入的连接信息。未保存的清理异常仅随本次响应返回。
+    for changes in (dict(environment_id="0", version="0"), {}):
+        with mac_demo(), transport(reply(xml()), ADDED, reply(b"", 403), *([ADDED, DELETED] * 3)) as send:
+            old = actions.page_data()
+            form = check_form(server="new.invalid", dexapi_username="other-user", dexapi_password="new-key", **changes)
+            result = actions.test_connection("dexapi", form)
             check_safe(result)
-            assert result["success"] and result["data"]["cleanup"] is None
-            mac = None
-            for call, verb in zip(result["api_calls"], ("add_list_values", "delete_list_values")):
-                tree = ET.fromstring(call["request"])
-                assert tree.find("TRANSACTION").get("TYPE") == verb
-                assert tree.find(".//LIST").get("NAME") == name
-                value = tree.findtext(".//VALUE")
-                assert len(value) == 12 and int(value[:2], 16) & 3 == 2
-                if mac is None:
-                    mac = value
-                assert value == mac
-            macs.add(mac)
-        with unittest.TestCase().assertRaises(actions.ActionError):
-            actions.check_list(step)
-        assert len(macs) == 4 and send.call_count == 9
-        assert not actions.page_data()["pending_cleanups"]
-        assert actions.page_data()["list_checks"] == dict.fromkeys(config.DEMO_LISTS, "available")
-        with storage.connection() as db:
-            details = str(db.execute("SELECT group_concat(details) FROM api_logs").fetchone()[0])
-            assert "add_list_values" in details and not any(mac in details for mac in macs)
+            assert result["success"] and not result["data"]["persisted"]
+            assert [row["status"] for row in result["data"]["checks"]] == ["review"] + ["available"] * 3
+            cleanup = result["data"]["checks"][0]["cleanup"]
+            assert cleanup["list_name"] == LIST and cleanup["id"] is None
+            assert cleanup["mac"] == ET.fromstring(send.call_args_list[1].args[4]).findtext(".//VALUE")
+            assert send.call_count == 9
+            for call in send.call_args_list:
+                assert call.args[0] == "new.invalid" and call.args[-1] != PIN
+                auth = call.args[3]["Authorization"]
+                assert base64.b64decode(auth.split()[1]).decode() == f"other-user@{ACCOUNT}:new-key"
+                assert auth not in str(result) and "new-key" not in str(result)
+            assert old == actions.page_data()
+            with storage.connection() as db:
+                assert storage.get_environment(db, 1)["dexapi_password"] == security.obfuscate(PASSWORD)
+                assert not db.execute("SELECT 1 FROM api_logs").fetchone()
 
 
 def test_list_checks_do_not_delete_on_uncertain_add_or_denial():
@@ -699,28 +616,27 @@ def test_list_checks_do_not_delete_on_uncertain_add_or_denial():
         (reply(b"", None, error="超时"), "review"),
         (reply(b"", None, sent=False, error="证书未信任"), "failed"),
     ):
-        with mac_demo() as (ctx, rid), transport(reply(xml()), answer) as send:
-            step = begin_checks()
-            summary = actions.page_data()["active"]["dexapi_summary"]
-            result = actions.check_list(step)
-            assert not result["success"] and result["data"]["status"] == expected, expected
-            assert send.call_count == 2 and len(result["api_calls"]) == 1
+        with mac_demo(), transport(reply(xml()), answer, *([ADDED, DELETED] * 3)) as send:
+            result = actions.test_connection("dexapi", check_form())
+            checks = result["data"]["checks"]
+            assert result["success"] and checks[0]["status"] == expected, expected
+            assert all(row["status"] == "available" for row in checks[1:])
+            assert send.call_count == len(result["api_calls"]) == 8
+            assert ET.fromstring(send.call_args_list[2].args[4]).find(".//LIST").get("NAME") == config.DEMO_LISTS[1]
             page = actions.page_data()
-            assert page["active"]["dexapi_summary"] == summary
+            assert page["active"]["dexapi_summary"] == result["message"]
             assert bool(page["pending_cleanups"]) == (expected == "review")
-            if expected == "missing":
-                with unittest.TestCase().assertRaises(actions.ActionError):
-                    actions.submit_request(dict(ctx, mac="020000000002"))
 
 
 def test_list_checks_cleanup_failure_and_confirmation():
-    for error in (reply(b"Forbidden", 403), reply(xml("Done")), reply(b"", None), OSError("private")):
-        with mac_demo(), transport(reply(xml()), ADDED, error) as send:
-            step = begin_checks()
-            result = actions.check_list(step)
-            assert result["data"]["status"] == "review" and not result["success"]
+    for error in (reply(b"Forbidden", 403), reply(xml("Denied", "FSAPI_BAD_PERMISSIONS")),
+                  reply(xml("Done"), 500), reply(b"<FSAPI>"), reply(b"", None), OSError("private")):
+        with mac_demo(), transport(reply(xml()), ADDED, error, *([ADDED, DELETED] * 3)) as send:
+            result = actions.test_connection("dexapi", check_form())
+            failed = result["data"]["checks"][0]
+            assert result["success"] and failed["status"] == "review"
             pending, = actions.page_data()["pending_cleanups"]
-            assert result["data"]["cleanup"] == pending and pending["mac"] in str(result["api_calls"])
+            assert failed["cleanup"] == pending and pending["mac"] in str(result["api_calls"])
             assert "private" not in str(result)
             form = dict(active_id="1", active_version="1", log_id=str(pending["id"]), confirm="yes")
             for bad in (dict(form, confirm=""), dict(form, active_id="2"), dict(form, log_id="bad")):
@@ -730,71 +646,48 @@ def test_list_checks_cleanup_failure_and_confirmation():
             assert not actions.page_data()["pending_cleanups"]
             with unittest.TestCase().assertRaises(actions.ActionError):
                 actions.confirm_cleanup(form)
-            assert send.call_count == 3
+            assert send.call_count == 9
 
 
-def test_list_checks_interleaved_authentication():
-    entered, release = threading.Event(), threading.Event()
-
-    def late(*args):
-        if not entered.is_set():
-            entered.set()
-            assert release.wait(5)
-            return reply(xml())
-        return reply(b"", 401)
-
-    with mac_demo(), patch.object(security, "https_request", side_effect=late) as send, ThreadPoolExecutor(1) as pool:
-        future = pool.submit(actions.test_connection, "dexapi", check_form())
-        try:
-            assert entered.wait(5)
-            latest = actions.test_connection("dexapi", check_form())
-            assert not latest["success"] and not latest["data"].get("check_id")
-        finally:
-            release.set()
-        with unittest.TestCase().assertRaises(actions.ActionError):
-            future.result()
-        assert actions.page_data()["active"]["dexapi_summary"] == latest["message"]
-        assert send.call_count == 2
-
-
-def test_list_checks_hold_writer_but_not_database_during_both_calls():
-    with mac_demo() as (ctx, rid), transport(reply(xml())):
-        step = begin_checks()
+def test_list_checks_hold_writer_but_not_database():
+    with mac_demo() as ctx:
         observed = []
+
         def guard(*args):
+            with unittest.TestCase().assertRaises(actions.ActionError):
+                actions.test_connection("dexapi", check_form())
+            with unittest.TestCase().assertRaises(actions.ActionError):
+                actions.submit_request(ctx)
+            with unittest.TestCase().assertRaises(actions.ActionError):
+                actions.change_environment("disable", check_form())
+            if b"<LISTS />" in args[4]:
+                return reply(xml())
             with storage.connection(write=True) as db:
                 pending, = storage.pending_cleanups(db, 1)
                 assert pending["mac"] == ET.fromstring(args[4]).findtext(".//VALUE")
             with unittest.TestCase().assertRaises(actions.ActionError):
-                actions.check_list(step)
-            with unittest.TestCase().assertRaises(actions.ActionError):
-                actions.process_request(ctx, rid, "approve", {})
-            with unittest.TestCase().assertRaises(actions.ActionError):
                 actions.confirm_cleanup(dict(ctx, confirm="yes", log_id=str(pending["id"])))
-            with unittest.TestCase().assertRaises(actions.ActionError):
-                actions.change_environment("disable", check_form())
             observed.append(pending)
-            return ADDED if len(observed) == 1 else DELETED
+            return ADDED if len(observed) % 2 == 1 else DELETED
+
         with patch.object(security, "https_request", side_effect=guard) as send:
-            assert actions.check_list(step)["success"]
-            assert send.call_count == 2 and observed[0] == observed[1]
+            result = actions.test_connection("dexapi", check_form())
+            assert result["success"] and all(row["status"] == "available" for row in result["data"]["checks"])
+            assert send.call_count == 9 and observed[::2] == observed[1::2]
 
 
 def test_list_checks_storage_errors_preserve_targets():
-    with mac_demo(), transport(reply(xml()), ADDED, DELETED) as send:
-        step = begin_checks()
-        with patch.object(storage, "begin_list_check", side_effect=sqlite3.OperationalError), \
-                unittest.TestCase().assertRaises(sqlite3.Error):
-            actions.check_list(step)
+    with mac_demo(), transport(reply(xml()), reply(xml()), *([ADDED, DELETED] * 4)) as send:
+        with patch.object(storage, "begin_list_check", side_effect=sqlite3.OperationalError):
+            result = actions.test_connection("dexapi", check_form())
+        assert result["success"] and [c["status"] for c in result["data"]["checks"]] == ["failed"] * 4
         assert send.call_count == 1 and not actions.page_data()["pending_cleanups"]
-        with patch.object(storage, "finish_list_check", side_effect=sqlite3.OperationalError):
-            result = actions.check_list(step)
-        assert not result["success"] and result["data"]["stopped"]
-        assert result["data"]["status"] == "review"
-        assert actions.page_data()["pending_cleanups"] == [result["data"]["cleanup"]]
-        with unittest.TestCase().assertRaises(actions.ActionError):
-            actions.check_list(dict(step, list_name=config.DEMO_LISTS[1]))
-        assert send.call_count == 3
+        with patch.object(storage, "end_list_check", side_effect=sqlite3.OperationalError):
+            result = actions.test_connection("dexapi", check_form())
+        checks = result["data"]["checks"]
+        assert result["success"] and [row["status"] for row in checks] == ["review"] * 4
+        assert actions.page_data()["pending_cleanups"] == [row["cleanup"] for row in checks]
+        assert send.call_count == 10
 
 
 if __name__ == "__main__":
