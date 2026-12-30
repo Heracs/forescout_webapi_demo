@@ -15,7 +15,7 @@ import unittest
 
 MODULES = ("test_mac", "test_security", "test_server", "test_storage",
            "test_template", "test_forescout", "test_hosts", "test_events", "test_host_query",
-           "test_i18n", "test_search")
+           "test_i18n", "test_search", "test_admin_api", "test_admin_env")
 _blocked = []
 
 

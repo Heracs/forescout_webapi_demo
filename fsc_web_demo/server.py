@@ -13,7 +13,7 @@ from pathlib import Path
 from . import __version__, actions, events, host_query, storage
 from .i18n import request_language, use_language, t
 from .views import (page_setup, page_scenario1_request, page_scenario1_admin,
-                    page_security_event, page_host_query, _request_row)
+                    page_security_event, page_host_query, page_network_segments, _request_row)
 
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {
@@ -100,7 +100,9 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
             self._html(page_scenario1_request(actions.page_data()))
         elif path in ("/demo/mac-list/admin", "/admin/mac-list/requests"):
             self._html(page_scenario1_admin(actions.page_data(include_requests=True)))
-        elif match := re.fullmatch(r"/api/preview/(webapi|dexapi)", path):
+        elif path == "/demo/network-segments":
+            self._html(page_network_segments(actions.page_data()))
+        elif match := re.fullmatch(r"/api/preview/(webapi|dexapi|adminapi)", path):
             self._json(actions.preview(self._request_context(), match[1]))
         elif match := re.fullmatch(r"/api/scenario/mac-list/([^/]*)/status", path):
             rid = request_id(match[1])
@@ -119,12 +121,34 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
         query = re.fullmatch(r"/api/scenario/host-query(?:/(classification|policies|policy))?", path)
         if query:
             return self._json(host_query.run(self._request_context(), self._parse_form(body), query[1]))
+        segments = re.fullmatch(r"/api/scenario/network-segments(?:/(preview|confirm))?", path)
+        if segments:
+            fields = self._parse_form(body)
+            if not segments[1]:
+                if fields:
+                    return self._error(400, t("api.admin.no_parameters"))
+            else:
+                required = {"operation"}
+                if fields.get("operation") in ("create", "add", "delete"):
+                    required.add("value")
+                    if not fields.get("value", "").strip():
+                        return self._error(400, t("http.bad_form"))
+                elif fields.get("operation") != "remove":
+                    return self._error(400, t("http.bad_form"))
+                if segments[1] == "confirm":
+                    required.add("revision")
+                    if not re.fullmatch(r"[a-f0-9]{64}", fields.get("revision", "")):
+                        return self._error(400, t("api.admin.changed"))
+                if fields.keys() != required:
+                    return self._error(400, t("http.bad_form"))
+            return self._json(actions.network_segments(self._request_context(), **fields))
         operation = re.fullmatch(r"/setup/(save|switch|disable|enable|delete)", path)
         action = re.fullmatch(r"/api/scenario/mac-list/([^/]*)/(revoke|confirm)", path)
         event = re.fullmatch(r"/api/scenario/security-event/([a-z-]+)", path)
         if event and event[1] in events.OPERATIONS:
             return self._json(events.run(self._request_context(), event[1], self._parse_form(body)))
-        tests = {"/api/setup/test-webapi": "webapi", "/api/setup/test-dexfsapi": "dexapi"}
+        tests = {"/api/setup/test-webapi": "webapi", "/api/setup/test-dexfsapi": "dexapi",
+                 "/api/setup/test-adminapi": "adminapi"}
         if not (operation or action or path in tests
                 or path in ("/api/setup/confirm-cleanup", "/api/scenario/mac-list/register")):
             return self._error(404, t("http.not_found"))
@@ -233,7 +257,6 @@ def start_server(host: str, port: int, ssl_enabled: bool = False):
         raise ValueError("仅允许本机回环地址")
     try:
         with storage.instance_lock():
-            storage.init_db()
             with ThreadingHTTPServer(("127.0.0.1", port), FSCRequestHandler) as server:
                 # 关闭服务时先等待请求线程退出，最后才释放数据目录锁。
                 server.daemon_threads = False
@@ -243,6 +266,8 @@ def start_server(host: str, port: int, ssl_enabled: bool = False):
                     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                     ctx.load_cert_chain(SSL_CERT_FILE, SSL_KEY_FILE)
                     server.socket = ctx.wrap_socket(server.socket, server_side=True)
+                # 先确认端口与证书可用，再对旧库做原位升级。
+                storage.init_db()
                 with storage.connection(write=True) as db:
                     storage.recover_processing(db)
                 proto = "https" if ssl_enabled else "http"

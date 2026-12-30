@@ -59,7 +59,11 @@ def _environments(data):
 
 def _accounts(env):
     fields = []
-    for key, label in (("webapi", "Web API"), ("dexapi", "DEX")):
+    for key, label, role, preview in (
+        ("webapi", "Web API", t("ui.setup.webRole"), t("ui.setup.previewWeb")),
+        ("dexapi", "DEX", t("ui.setup.dexRole"), t("ui.setup.previewDex")),
+        ("adminapi", "Admin API", t("ui.setup.adminRole"), t("ui.setup.previewAdmin")),
+    ):
         configured = env.get(key + "_password_set")
         summary = env.get(key + "_summary") or t("ui.setup.notTested")
         tested = env.get(key + "_tested_at", "")
@@ -70,8 +74,6 @@ def _accounts(env):
               <label for="dexapi_account">DEX Account Name</label>
               <input id="dexapi_account" name="dexapi_account" value="{h(env.get('dexapi_account'))}">
             </div>"""
-        role = t("ui.setup.webRole" if key == "webapi" else "ui.setup.dexRole")
-        preview = t("ui.setup.previewWeb" if key == "webapi" else "ui.setup.previewDex")
         fields.append(f"""
           <div class="service-title">
             <h3>{label} <span>{role}</span></h3>
@@ -141,6 +143,7 @@ def page_setup(data, new=False):
           {cancel}
           <button type="button" class="btn btn-success" data-service="webapi" data-action="/api/setup/test-webapi">{t("ui.setup.testWeb")}</button>
           <button type="button" class="btn btn-success" data-service="dexapi" data-action="/api/setup/test-dexfsapi">{t("ui.setup.testDex")}</button>
+          <button type="button" class="btn btn-success" data-service="adminapi" data-action="/api/setup/test-adminapi">{t("ui.setup.testAdmin")}</button>
         </div>
         <p class="field-hint">{t("ui.setup.passwordHint")}</p>
         {_pending_cleanups(env, data)}
@@ -296,7 +299,7 @@ def _event_card(active, mapping):
             <label><input type="radio" name="kind" value="mac"{"" if web else " disabled"}>{t("ui.event.mac")}</label>
           </div>
         </div>
-        <div class="form-group event-address">
+        <div class="form-group address-row">
           <input id="event-address" name="address" placeholder="{t("ui.event.ipExample")}" required>
           <button type="button" data-event="locate" hidden>{t("ui.event.locate")}</button>
         </div>
@@ -423,3 +426,49 @@ def page_host_query(data):
     guide = render_log_placeholder(t("ui.nav.query"), t("ui.query.guideHint"))
     return render_split_page(active, t("ui.nav.query"), left, guide,
                              scenario_desc=desc, sub_tabs=tabs, active_nav="host-query")
+
+
+def page_network_segments(data):
+    active = data["active"]
+    title = t("ui.nav.segments")
+    desc = f"""<header class="scenario-desc">
+      <div><h1>{title}</h1><p>{t("ui.segments.overview")}</p></div>
+    </header>"""
+    if not active:
+        left = render_setup_redirect()
+    elif not active.get("adminapi_password_set"):
+        left = f"""<div class="card">
+          <p class="warning-box">{t("env.admin_required")}</p>
+          <a href="/setup" class="btn btn-primary">{t("ui.setup.open")}</a></div>"""
+    else:
+        left = f"""<div class="card" id="network-segments">
+          <div class="setup-title">
+            <h2>{t("ui.segments.tree")}</h2>
+            <button type="button" id="refresh-segments" class="btn btn-primary">{t("ui.segments.refresh")}</button>
+          </div>
+          <div class="form-result" role="status"></div>
+          <div id="segment-controls" hidden>
+            <p id="segment-missing" class="field-hint" hidden>{t("ui.segments.missing")}</p>
+            <form id="segment-add" class="form-group" method="post" autocomplete="off">
+              <label for="segment-cidr">{t("ui.segments.cidr")}</label>
+              <textarea id="segment-cidr" name="value" rows="3" spellcheck="false"
+                        placeholder="10.0.0.0/26&#10;10.0.0.64/26" required></textarea>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-success"
+                        data-create="{t("ui.segments.create")}" data-add="{t("ui.segments.add")}"></button>
+                <button type="button" id="segment-remove" class="btn btn-danger" hidden>{t("ui.segments.remove")}</button>
+              </div>
+            </form>
+          </div>
+          <div id="segment-confirm" class="warning-box" hidden>
+            <strong></strong>
+            <pre class="segment-ranges"></pre>
+            <div class="form-actions">
+              <button type="button" id="segment-apply"></button>
+              <button type="button" id="segment-cancel">{t("ui.segments.cancel")}</button>
+            </div>
+          </div>
+          <div id="segment-tree"></div>
+        </div>"""
+    return render_split_page(active, title, left, render_log_placeholder(title, t("ui.segments.guide")),
+                             scenario_desc=desc, active_nav="network-segments")

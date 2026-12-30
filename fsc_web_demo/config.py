@@ -1,14 +1,25 @@
 """常量配置"""
 
 import os
+from pathlib import Path
 
 # 服务器
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
+DB_SIDECARS = ("-wal", "-shm", "-journal")
 
-# 数据库（存储在 fsc_web_demo/data/ 下）
-DB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-DB_PATH = os.path.join(DB_DIR, "demo.sqlite3")
+
+def _database_path(package):
+    """只检查程序包和项目根目录。残留文件和链接也须交给启动检查。"""
+    default = package / "data" / "demo.sqlite3"
+    for path in (default, package.parent / "data" / default.name):
+        if path.parent.is_symlink() or any(os.path.lexists(str(path) + s) for s in ("", *DB_SIDECARS)):
+            return path
+    return default
+
+
+DB_PATH = str(_database_path(Path(__file__).resolve().parent))
+DB_DIR = os.path.dirname(DB_PATH)
 
 # 各演示环境使用相同的四个专用 Property List。
 DEMO_LISTS = ("Demo-Employee", "Demo-Supplier", "Demo-IoT", "Demo-Exception")

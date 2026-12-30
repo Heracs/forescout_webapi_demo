@@ -35,6 +35,7 @@ if (changes) changes.onmessage = () => {
     document.getElementById("event-confirm")?.setAttribute("hidden", "");
     document.getElementById("event-location")?.replaceChildren();
     document.getElementById("host-result")?.replaceChildren();
+    document.getElementById("network-segments")?.remove();
     document.getElementById("policy-form")?.remove();
     panel.replaceChildren();
     const notice = textNode("a", "badge badge-warn", t("js.env.changed"));
@@ -151,7 +152,8 @@ function renderBody(call) {
     const box = textNode("div", "log-body", "");
     const tabs = textNode("div", "log-tabs", "");
     const body = textNode("div", "", "");
-    const detail = call.path === "/api/policies" || call.path.startsWith("/api/hosts?") ||
+    const segments = call.path.startsWith("/adminapi/segments");
+    const detail = segments || call.path === "/api/policies" || call.path.startsWith("/api/hosts?") ||
         (call.path.startsWith("/api/hosts/") && !call.path.includes("?"));
     let response = call.outcome !== "preview" && Boolean(call.response) &&
         (call.api !== "DEX" || call.outcome !== "success");
@@ -176,11 +178,13 @@ function renderBody(call) {
         if (!response) {
             const headers = Object.entries(call.request_headers || {})
                 .map(([name, text]) => name + ": " + text);
+            // 实际的授权头只在服务端发出，这里展示调用格式。
+            if (segments) headers.push("Authorization: Bearer ********");
             if (headers.length) body.append(textNode("pre", "log-headers", headers.join("\n")));
         } else if (call.fields?.length) {
             body.append(fieldSearch(call.fields));
         }
-        const label = response ? (detail ? t("js.log.host") :
+        const label = response ? (segments ? t("js.segments.response") : detail ? t("js.log.host") :
             call.api === "DEX" ? t("js.log.dex") :
             call.fields ? t("js.log.fields") : t("js.log.response"))
             : t("js.log.request");
@@ -547,15 +551,12 @@ if (form) {
     form.addEventListener("input", event => {
         result.textContent = "";
         const name = event.target.name;
-        // 地址或账号变化时，连尚未保存的输入密码也不带到新目标。
-        if (name === "server" || name === "webapi_username") form.elements.webapi_password.value = "";
-        if (name === "server" || name === "dexapi_username" || name === "dexapi_account") {
-            form.elements.dexapi_password.value = "";
-        }
         if (form.id === "setup-form" && name !== "name") {
             panel.replaceChildren(guide);
-            for (const service of ["webapi", "dexapi"]) {
+            for (const service of ["webapi", "dexapi", "adminapi"]) {
                 if (name === "server" || name.startsWith(service + "_")) {
+                    // 切换服务器或账号时不带入之前输入的密码。
+                    if (name !== service + "_password") form.elements[service + "_password"].value = "";
                     document.getElementById(service + "-summary").textContent = "";
                 }
             }
@@ -1061,3 +1062,165 @@ function setupHostQuery(query) {
 
 const hostQuery = document.getElementById("host-query-form");
 if (hostQuery) setupHostQuery(hostQuery);
+
+// 各节点展开后只显示直接配置的范围，子节点独立展开。
+function segmentBranch(node, remove, added) {
+    const branch = document.createElement("details");
+    const target = remove && node.name === "Demo-IPAM";
+    if (target) branch.open = true;
+    const label = textNode("summary", "", node.name);
+    label.append(textNode("span", "", t("js.segments.ranges", {count: node.ranges.length})));
+    branch.append(label);
+    if (node.description) branch.append(textNode("p", "field-hint", node.description));
+    if (node.ranges.length) {
+        const list = document.createElement("ul");
+        for (const range of node.ranges) {
+            const row = document.createElement("li");
+            if (target) {
+                const item = textNode("label", "", range);
+                const box = document.createElement("input");
+                box.type = "checkbox";
+                box.value = range;
+                box.disabled = /[\r\n]/.test(range);
+                item.prepend(box);
+                row.append(item);
+                if (added.has(range)) row.className = "segment-added";
+            } else {
+                row.textContent = range;
+            }
+            list.append(row);
+        }
+        if (target) {
+            const selected = () => Array.from(list.querySelectorAll("input:checked"), box => box.value);
+            const button = tool("", () => remove(selected().join("\n")), "btn btn-danger");
+            function updateSelection() {
+                const count = selected().length;
+                button.disabled = !count;
+                button.textContent = t("js.segments.delete", {count});
+            }
+            list.addEventListener("change", updateSelection);
+            updateSelection();
+            branch.append(button);
+        }
+        branch.append(list);
+    } else if (!node.nodes.length) {
+        branch.append(textNode("p", "field-hint", t("js.segments.empty")));
+    }
+    for (const child of node.nodes) {
+        const subtree = segmentBranch(child, remove, added);
+        if (subtree.open) branch.open = true;
+        branch.append(subtree);
+    }
+    return branch;
+}
+
+function setupSegments(refresh) {
+    const tree = document.getElementById("segment-tree");
+    const controls = document.getElementById("segment-controls");
+    const missing = document.getElementById("segment-missing");
+    const removeNode = document.getElementById("segment-remove");
+    const add = document.getElementById("segment-add");
+    const submit = add.querySelector("button[type=submit]");
+    const confirm = document.getElementById("segment-confirm");
+    const apply = document.getElementById("segment-apply");
+    const cancel = document.getElementById("segment-cancel");
+    let pending;
+
+    function preview(operation, value) {
+        if (!pending) run("/preview", value === undefined ? {operation} : {operation, value});
+    }
+
+    async function run(path = "", fields) {
+        if (stale || refresh.disabled) return;
+        const writing = path === "/confirm";
+        refresh.disabled = true;
+        pending = null;
+        confirm.hidden = true;
+        // 刷新或确认后，只显示重新读取的网络树。
+        if (!path || writing) {
+            tree.replaceChildren();
+            controls.hidden = true;
+        }
+        controls.inert = tree.inert = true;
+        result.textContent = "";
+        const loading = writing ? t("js.common.processing") : path ? t("js.log.loadingPreview") : t("js.segments.loading");
+        panel.replaceChildren(textNode("div", "log-time", loading));
+        try {
+            const body = fields && new URLSearchParams(fields);
+            const {response, data} = await sendRequest("/api/scenario/network-segments" + path,
+                {method: "POST", headers: environmentHeaders(), body}, writing ? 80000 : path ? 50000 : 30000);
+            if (stale) return;
+            panel.replaceChildren();
+            addCalls(panel, data.api_calls || []);
+            // 双栏演示时让最后一步的 PUT 预览或回读正文和左侧操作同屏。
+            if (path && panel.lastElementChild && window.matchMedia("(min-width: 851px)").matches) {
+                panel.lastElementChild.scrollIntoView({block: "nearest"});
+            }
+            if (!response.ok || !data.success) {
+                showResult(data.message || t("js.common.failed"), false);
+                return;
+            }
+            const {node, editable, edit_message, can_create, can_remove, value, values, revision} = data.data;
+            const operation = fields?.operation;
+            const adding = operation === "add" || operation === "create";
+            if (path === "/preview") {
+                if (!revision || value !== (fields.value ?? "") || !Array.isArray(values)) throw new Error();
+                const action = {add: "Add", delete: "Delete", create: "Create", remove: "Remove"}[operation];
+                confirm.querySelector("strong").textContent = t("js.segments.preview" + action, {count: values.length});
+                confirm.querySelector("pre").textContent = values.join("\n");
+                apply.textContent = t("js.segments.confirm" + action);
+                apply.className = adding ? "btn btn-success" : "btn btn-danger";
+                pending = {...fields, revision};
+                confirm.hidden = false;
+                controls.hidden = true;
+                // 避免按回车误确认写入。
+                cancel.focus();
+                return;
+            }
+            const remove = editable ? range => preview("delete", range) : null;
+            const root = segmentBranch(node, remove, new Set(adding ? values : []));
+            root.open = true;
+            tree.replaceChildren(root);
+            add.reset();
+            submit.value = can_create ? "create" : "add";
+            submit.textContent = submit.dataset[submit.value];
+            missing.hidden = !can_create;
+            removeNode.hidden = can_remove !== true;
+            controls.hidden = !editable && !can_create;
+            if (controls.hidden && edit_message) tree.prepend(textNode("div", "warning-box", edit_message));
+            showResult(data.message, true);
+            if (writing && values?.length) result.append(textNode("pre", "segment-ranges", values.join("\n")));
+        } catch (error) {
+            if (stale) return;
+            panel.replaceChildren();
+            const reason = error.name === "AbortError" ? t("js.common.timeout") : t("js.common.invalid");
+            showResult(reason + " " + t("js.segments.check"), false);
+        } finally {
+            if (!stale) {
+                controls.inert = false;
+                tree.inert = !!pending;
+                refresh.disabled = false;
+                if (result.textContent) (tree.querySelector(".segment-added") || result).scrollIntoView({block: "nearest"});
+            }
+        }
+    }
+    refresh.addEventListener("click", () => run());
+    removeNode.addEventListener("click", () => preview("remove"));
+    add.addEventListener("submit", event => {
+        event.preventDefault();
+        const input = add.querySelector("textarea");
+        input.value = input.value.split("\n").map(line => line.trim()).filter(Boolean).join("\n");
+        if (input.reportValidity()) preview(submit.value, input.value);
+    });
+    apply.addEventListener("click", () => { if (pending) run("/confirm", pending); });
+    cancel.addEventListener("click", () => {
+        pending = null;
+        confirm.hidden = true;
+        controls.hidden = tree.inert = false;
+        showResult(t("js.segments.cancelled"), true);
+    });
+    run();
+}
+
+const refreshSegments = document.getElementById("refresh-segments");
+if (refreshSegments) setupSegments(refreshSegments);

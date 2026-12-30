@@ -1,6 +1,6 @@
 # Forescout Web API Demo operations manual
 
-v1.4.0 · [简体中文](operation-manual.zh-CN.md) · [Quick start](../README.md) · [API integration guide](api-guide.md)
+v1.5.0 · [简体中文](operation-manual.zh-CN.md) · [Quick start](../README.md) · [API integration guide](api-guide.md)
 
 For a first demo, start with **read-only Web API queries**. Find a group of devices, then inspect one host’s network location and security information. Add DEX when you want to show how an external system can send information back to Forescout.
 
@@ -11,10 +11,11 @@ For a first demo, start with **read-only Web API queries**. Find a group of devi
 | Which device generated an alert? | Host Query → Single host | Read only |
 | How can an external alert inform a policy? | Security Events | Updates or clears host properties after confirmation |
 | Can I register a device before it connects? | MAC Registration | Adds a list member on submission and removes it on confirmed deletion |
+| Can IPAM keep office subnets in sync? | Network Segments | Browsing is read-only. Node changes submit the full tree. Range changes submit one leaf |
 
 ## 1. Start and configure the demo
 
-Extract the package to a new, writable directory on a trusted demo machine. From the directory containing `fsc_web_demo`, run `python3 -m fsc_web_demo` or `py -3 -m fsc_web_demo` on Windows. Open [Setup](http://127.0.0.1:8000/setup). Only one instance can use a given data directory. Press `Ctrl+C` to stop it.
+For a new installation, extract the full package into a writable directory on a trusted demo machine. From the directory containing `fsc_web_demo`, run `python3 -m fsc_web_demo` or `py -3 -m fsc_web_demo` on Windows. Open [Setup](http://127.0.0.1:8000/setup). Only one instance can use a given data directory. Press `Ctrl+C` to stop it.
 
 - English is the default. The demo opens in Simplified Chinese when the browser’s preferred language is `zh-CN` or `zh-Hans-CN`. The language selector sits to the right of the current environment. The browser remembers your choice. Switching reloads the page and clears unsaved input and displayed calls without replaying writes.
 - To change the local port, add `--port 8080`. For local HTTPS, place a browser-trusted certificate chain matching the local address and its private key in `fsc_web_demo/ssl_cert/cert.pem` and `key.pem` respectively. Start with `--ssl` to use port `8443` by default. Outbound connections to Forescout always use HTTPS on port 443.
@@ -25,6 +26,7 @@ Extract the package to a new, writable directory on a trusted demo machine. From
 |---|---|---|
 | Read hosts, policies and properties | Web API username and password with appropriate read access | **Test Web API** signs in and retrieves the field catalog. Run a host and policy query to verify those permissions |
 | Register MACs or report and clear risks | DEX Account Name, username and password with Lists or Hosts access and permissions on the target objects | **Test DEX** authenticates and then checks four lists. Verify Hosts writes separately using dedicated properties |
+| Browse or update network segments | Dedicated Admin API username and password with segment read access and, for changes, update rights | **Test Admin API** signs in and counts nodes and ranges. It sends no PUT and cannot establish update rights |
 
 **Test DEX performs real writes that may trigger policies.** Even with unsaved settings, successful authentication using an empty list request starts a check of each dedicated list below. The demo adds a different random test MAC to each list and attempts deletion only after a confirmed new addition. Previews send nothing.
 
@@ -89,9 +91,26 @@ In the DEX plugin’s **CounterACT Web Service** configuration, create single-va
 
 The management page shows local records for the current environment only. It cannot enumerate all remote members. A successful addition can also be a repeat write. **Remove only members you know the demo owns.**
 
-## 5. Verify responses and finish
+## 5. Assign and reclaim office subnets
 
-Expand a step under **API Calls**. Switch between **Request** and **Response**, or between **Pretty** and **Raw**. Raw content is still redacted. Query copy buttons provide only a masked path or summary. Check addresses, accounts, policies and host details visible on screen before projecting or taking screenshots.
+The demo plays the role of an IP address management (IPAM) system. **Creating or deleting a node submits the full network tree.** Use a dedicated lab and avoid concurrent edits. Every change starts with a preview. **Cancel** leaves the PUT unsent.
+
+1. Save the Admin API account in **Setup**. Web API and DEX credentials are optional. Select **Test Admin API**, open [Network Segments](http://127.0.0.1:8000/demo/network-segments) and note the initial tree and ranges.
+2. **First PUT, create and assign.** If `Demo-IPAM` is absent from the tree, enter one unused IPv4 CIDR per line, for example `10.0.0.0/26` and `10.0.0.64/26`. Select **Create demo node and add subnets**. Check that the preview adds only one child of `*root` with both subnets. Confirm and verify the full-tree readback.
+3. **Second PUT, clean up.** Wait for the write interval, then select **Delete demo node and subnets**. Check that the preview removes only the newly created `Demo-IPAM` and its remaining subnets. Confirm, select **Refresh tree** and compare the result with the initial tree.
+
+**Optional batch demo.** Run these steps before cleanup or on an existing leaf reserved for the demo. Each step sends one PUT for the `Demo-IPAM` leaf alone.
+
+- If both `10.0.0.128/26` and `10.0.0.192/26` are unused, enter them on separate lines and select **Add subnets**. Review the preview and confirm. An invalid CIDR, duplicate or known overlap blocks the entire batch.
+- After readback, check both new entries and select **Delete selected (2)**. Review the preview and confirm. Verify that the description and original ranges remain.
+
+**When can I delete the node?** Use the same environment, server and Admin API username that created it. The current server process must have created the node and verified its latest contents. Saving unrelated settings or a DEX mapping preserves cleanup eligibility. After saving or switching environments, return to the original environment, refresh and preview again. For a pre-existing node, after a restart or after an external change to the node, reclaim only ranges you know the demo added.
+
+**Wait between writes.** The [documented defaults](https://docs.forescout.com/modules-plugins/core-extensions/admin-api-plugin/admin-api-plugin/change-admin-api-command-request-rate-limits.htm) allow one segment read per second and one update per 300 seconds. Follow local limits for node and range changes. After HTTP 429, wait for the rate limit to reset. If the tree cannot be verified, node actions are unavailable. If a write times out or readback fails, check the Console and refresh the tree. The demo never retries the write automatically.
+
+## 6. Verify responses and finish
+
+Expand a step under **API Calls**. Switch between **Request** and **Response**, or between **Pretty** and **Raw**. Raw content is still redacted. Query copy buttons provide only a masked path or summary. Check network trees, addresses, accounts, policies and host details visible on screen before projecting or taking screenshots.
 
 | Symptom | What to check |
 |---|---|
@@ -102,4 +121,18 @@ Expand a step under **API Calls**. Switch between **Request** and **Response**, 
 
 The administration pages require no login. Local SQLite passwords use reversible obfuscation. Use a trusted environment. The demo automatically trusts a self-signed server certificate on first contact and remembers it for the current run. Verify the address first and check certificate changes with the administrator. Never distribute a used installation, database or private key.
 
-Clean up demo list entries and risk properties before finishing. Old databases are not migrated automatically. Use a fresh directory and configure the connection again when upgrading. To reset, stop the service and remove `fsc_web_demo/data/demo.sqlite3` and its companion files only if all local records can be discarded. A local reset leaves remote writes in place.
+Remove demo ranges, list entries and risk properties before finishing. To reset, stop the service and remove the active `data/demo.sqlite3` file and its companion files only if all local records can be discarded. A local reset leaves remote writes in place.
+
+## Upgrading
+
+**Before upgrading an early three-table installation**, use the old version to remove any demo MAC registrations still active on Forescout. The new version archives these records and logs, so you cannot revoke them from the new management page. If DEX is configured, check that its saved username includes the account in the form `user@account`. A missing account stops conversion.
+
+1. Stop the old server with Ctrl+C. Back up the entire `data/` folder, including any `-wal` and `-shm` files. Keep the original files together in place.
+2. Extract the update package. Copy the contents at the level containing `__main__.py`, `static/` and `locales/` into the existing `fsc_web_demo/` folder. Overwrite matching files. The update contains no database. If upgrading from the full package, merge folders. In Finder, replacing the entire `fsc_web_demo/` folder can erase your data.
+3. Run `python3 -m fsc_web_demo` from the original project root and refresh Setup. Check the active environment, server and account names. Leave passwords blank to reuse stored credentials. A service with no saved credentials still needs initial setup.
+
+The demo uses `fsc_web_demo/data/demo.sqlite3` by default, even if both databases exist. It checks `data/demo.sqlite3` in the project root only when the default database and its companion files are absent. Both paths work without `README.md`. The database stays in place.
+
+Startup stops if the selected data directory, lock file, database or companion files are symbolic links, or if companion files exist without the database. Check the directory and restore the complete backup if needed. Keep the backup private.
+
+On first startup with a recognized three-table database containing saved connections, the demo converts the settings in place and selects an environment named `Forescout`. To revert to an older database format, restore the matching backup along with the old program.

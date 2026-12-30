@@ -1,20 +1,27 @@
-"""Forescout Web API 和 DEX 协议。原始凭据和未过滤的回复不得进入结果字典。"""
+"""Forescout Web API、DEX 和 Admin API。原始凭据和未过滤的回复不得进入结果字典。"""
 import base64
 import ipaddress
 import json
 import re
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import Counter
 
-from . import config, security
+from . import config, security, segments
 from .mac import normalize_mac, validate_mac
 from .i18n import t
 
 DEX_PATH = "/fsapi/niCore/Lists"
 HOSTS_PATH = "/fsapi/niCore/Hosts"
+ADMIN_TOKEN_PATH = "/fsum/oauth2.0/token"
+SEGMENTS_PATH = "/adminapi/segments"
+SEGMENT_TARGET = SEGMENTS_PATH + "/" + segments.TARGET
+ADMIN_CLIENT_ID = "fs-oauth-client"
 CLASSIFICATION_FIELDS = ("prim_classification", "os_classification", "vendor_classification")
 MASKED_LOGIN = "username=********&password=********"
+ADMIN_LOGIN = f"grant_type=password&client_id={ADMIN_CLIENT_ID}&{MASKED_LOGIN}"
+MASKED_TOKEN = '{"access_token":"********"}'
 JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 
 
@@ -43,6 +50,15 @@ def _web_requests():
     ]
 
 
+def _admin_requests():
+    return [
+        dict(api="Admin API", step=t("api.admin.login"), method="POST", path=ADMIN_TOKEN_PATH,
+             request_headers={"Content-Type": "application/x-www-form-urlencoded"}, request=ADMIN_LOGIN),
+        dict(api="Admin API", step=t("api.admin.read"), method="GET", path=SEGMENTS_PATH,
+             request_headers={"Accept": "application/json"}, request="GET " + SEGMENTS_PATH),
+    ]
+
+
 def _dex_request(action, name=None, value=None):
     step = t("api.step.add") if action == "add_list_values" else t("api.step.remove")
     return dict(api="DEX", step=step if name else t("api.step.auth"), method="POST", path=DEX_PATH,
@@ -53,6 +69,8 @@ def _dex_request(action, name=None, value=None):
 def preview(kind):
     if kind == "webapi":
         calls = _web_requests()
+    elif kind == "adminapi":
+        calls = _admin_requests()
     else:
         calls = [_dex_request("add_list_values")]
     return _preview_result(calls)
@@ -85,6 +103,8 @@ def _call(server, call, timeout, fingerprint, authorization=None, body=None):
         error = t("api.http.auth_error")
     elif status == 403:
         error = t("api.http.denied")
+    elif status == 429 and call["api"] == "Admin API":
+        error = t("api.admin.limit")
     elif not error and status != 200:
         error = t("api.http.status", status=status) if status else t("api.http.invalid")
     step = call["step"]
@@ -99,9 +119,11 @@ def _call(server, call, timeout, fingerprint, authorization=None, body=None):
     return call, b"" if too_large else raw["body"]
 
 
-def _result(calls, data=None):
+def _result(calls, data=None, *, error=""):
     for call in calls:
         _copy_bodies(call)
+    if error:
+        return dict(success=False, message=error, data={}, api_calls=calls)
     last = calls[-1]
     return dict(success=last["outcome"] == "success", message=last["message"],
                 data=data or {}, api_calls=calls)
@@ -145,6 +167,18 @@ def share_call(call):
         entry["request"] = MASKED_LOGIN
         if call.get("response"):
             entry["response"] = t("api.redacted.jwt")
+    elif path == ADMIN_TOKEN_PATH:
+        entry["request"] = ADMIN_LOGIN
+        if call.get("response"):
+            entry["response"] = MASKED_TOKEN
+    elif path in (SEGMENTS_PATH, SEGMENT_TARGET):
+        entry["request"] = call["method"] + " " + path
+        if type(call.get("warning_count")) is int:
+            entry["warning_count"] = call["warning_count"]
+            entry["response"] = json.dumps({"warning_count": entry["warning_count"]})
+        if all(type(call.get(key)) is int for key in ("node_count", "range_count")):
+            entry.update(node_count=call["node_count"], range_count=call["range_count"])
+            entry["response"] = json.dumps({key: entry[key] for key in ("path", "node_count", "range_count")})
     elif path == "/api/policies" or path.startswith("/api/hosts?"):
         if path.startswith("/api/hosts?"):
             # 复制时仅保留筛选字段，丢弃具体值和未识别的参数。
@@ -197,6 +231,196 @@ def _json_object(body):
     except (ValueError, RecursionError):
         return None
     return obj if isinstance(obj, dict) else None
+
+
+# ─── Admin API · 网络树 ──────────────────────────────
+
+def _segment_tree(root, safe):
+    """只展示节点和地址范围，不透传其他元数据或认证信息。"""
+    counts = {"node_count": 0, "range_count": 0}
+
+    def visit(node):
+        if not isinstance(node, dict):
+            raise ValueError
+        name, description = node.get("name"), node.get("description")
+        nodes = [] if node.get("nodes") is None else node["nodes"]
+        ranges = [] if node.get("ranges") is None else node["ranges"]
+        if (not isinstance(name, str) or not name.strip()
+                or description is not None and not isinstance(description, str)
+                or not isinstance(nodes, list) or not isinstance(ranges, list)
+                or not all(isinstance(r, str) and r.strip() for r in ranges)):
+            raise ValueError
+        counts["node_count"] += 1
+        counts["range_count"] += len(ranges)
+        result = dict(name=safe(name, name=True),
+                      nodes=[visit(child) for child in nodes],
+                      ranges=[safe(r) for r in ranges])
+        if description is not None:
+            result["description"] = safe(description)
+        return result
+
+    return dict(node=visit(root), **counts)
+
+
+def _segment_response(raw, shown):
+    """面板保留 GET 的字段缺省和 null，字段值仅取自脱敏后的树。"""
+    result = {key: None if raw[key] is None else shown[key]
+              for key in ("name", "description", "ranges") if key in raw}
+    if "nodes" in raw:
+        result["nodes"] = None if raw["nodes"] is None else [
+            _segment_response(child, view) for child, view in zip(raw["nodes"], shown["nodes"])]
+    return result
+
+
+def admin_segments(server, username, password, fingerprint="", *, operation="", value="", revision="", scope=""):
+    """浏览、预览或确认一次修改。客户端只提交动作、范围和预览标记。"""
+    calls = []
+
+    node_change = operation in ("create", "remove")
+    # 环境版本只约束预览确认。保存其他场景的配置不影响已创建节点的归属。
+    owner = (scope[0] if isinstance(scope, tuple) else scope, server, username)
+    if (operation not in ("", "add", "delete", "create", "remove") or not isinstance(value, str)
+            or (not operation and (revision or value)) or (operation == "remove" and value)):
+        return _result(calls, error=t("api.admin.changed"))
+    try:
+        values = segments.parse_values(operation, value)
+    except ValueError as exc:
+        return _result(calls, error=str(exc))
+
+    login, tree = _admin_requests()
+    body = urllib.parse.urlencode(dict(grant_type="password", client_id=ADMIN_CLIENT_ID,
+                                      username=username, password=password)).encode()
+    login, raw = _call(server, login, config.LOGIN_TIMEOUT, fingerprint, body=body)
+    if login["message"]:
+        return _result([login])
+    token = (_json_object(raw) or {}).get("access_token")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+        login["message"] = t("api.admin.invalid_token")
+        return _result([login])
+    login.update(outcome="success", message=t("api.login.success"), response=MASKED_TOKEN)
+
+    calls.append(login)
+    auth = "Bearer " + token
+    # 服务器 IP 按完整地址匹配，避免把 .128 当成 .1 的回显。凭据仍按原规则脱敏。
+    address = re.compile(r"(?<!\d)" + re.escape(server) + r"(?!\d)") if re.fullmatch(r"[0-9.]+", server) else None
+    secrets = _web_secrets("" if address else server, "", password, token)
+
+    def safe(value, *, name=False):
+        decoded = urllib.parse.unquote_plus(value)
+        if username in (value, decoded) or (address and (address.search(value) or address.search(decoded))):
+            return t("api.redacted.sensitive")
+        return _safe_text(value, secrets, policy_name=name)
+
+    def read(step=None, *, whole=False):
+        request = tree.copy()
+        if step:
+            # 为连续 GET 预留一秒间隔，不重试受限或超时的操作。
+            time.sleep(1)
+            request["step"] = step
+            if not whole:
+                request.update(path=SEGMENT_TARGET, request="GET " + SEGMENT_TARGET)
+        call, raw = _call(server, request, config.QUERY_TIMEOUT, fingerprint, auth)
+        calls.append(call)
+        if call["message"]:
+            return None, None
+        try:
+            root = (_json_object(raw) or {}).get("node")
+            data = _segment_tree(root, safe)
+            response = json.dumps({"node": _segment_response(root, data["node"])}, ensure_ascii=False)
+        except (ValueError, RecursionError):
+            call["message"] = t("api.admin.invalid_tree")
+            return None, None
+        nodes, ranges = data["node_count"], data["range_count"]
+        call.update(outcome="success", message=t("api.admin.loaded", nodes=nodes, ranges=ranges),
+                    node_count=nodes, range_count=ranges, response=response)
+        return root, data
+
+    root, data = read()
+    if not data:
+        return _result(calls)
+    target, path = segments.select(root, data, owner)
+    if not operation:
+        return _result(calls, data)
+    if not node_change:
+        if not target:
+            return _result(calls, error=data["edit_message"])
+        original, subtree = read(t("api.admin.target"))
+        if not subtree:
+            return _result(calls)
+        if not segments.complete_leaf(original, subtree["node"]) or subtree["node"] != target:
+            segments.set_owned(owner)
+            return _result(calls, error=t("api.admin.changed"))
+    current = segments.digest([scope, server, username, path, root if node_change else original, operation, value])
+    if revision and current != revision:
+        return _result(calls, error=t("api.admin.changed"))
+    if operation in ("create", "add") and not segments.can_display(values, safe):
+        return _result(calls, error=t("api.admin.masked_range"))
+    try:
+        updated = (segments.change_node(root, data, operation, values) if node_change
+                   else segments.change(root, target, operation, values))
+    except ValueError as exc:
+        return _result(calls, error=str(exc))
+    if operation == "remove":
+        values = target["ranges"]
+    step = t("api.admin." + operation) if node_change else t("api.admin.update")
+    put = dict(api="Admin API", step=step, method="PUT", path=SEGMENTS_PATH,
+               request_headers={"Content-Type": "application/json", "Accept": "application/json"},
+               request=json.dumps(updated, ensure_ascii=False))
+    if not revision:
+        preview = _preview_result([put])
+        preview["message"] = put["message"] = t("api.admin.preview_tree" if node_change else "api.admin.preview")
+        preview["api_calls"] = _result(calls)["api_calls"] + [put]
+        preview["data"].update(value=value, values=values, revision=current)
+        return preview
+
+    put, raw = _call(server, put, config.QUERY_TIMEOUT, fingerprint, auth, put["request"].encode())
+    calls.append(put)
+    if put["message"]:
+        status = put["http_status"]
+        if put["sent"] and (not status or status in (200, 408) or status >= 500):
+            segments.set_owned(owner)
+            put.update(outcome="unknown", message=put["message"] + " " + t("api.admin.unverified"))
+        return _result(calls)
+    warnings = (_json_object(raw) or {}).get("warnings")
+    if isinstance(warnings, list):
+        put.update(warning_count=len(warnings), response=json.dumps({"warning_count": len(warnings)}))
+    put.update(outcome="success", message=t("api.admin.accepted"))
+
+    raw_after, after = read(t("api.admin.verify_tree" if node_change else "api.admin.verify"), whole=node_change)
+    check = calls[-1]
+    if operation == "create":
+        created = after and segments.verified_creation(root, raw_after, after, values)
+        verified = created is not None
+    elif operation == "remove":
+        verified = raw_after == updated
+    else:
+        verified = after and segments.complete_leaf(raw_after, after["node"]) and segments.verified(updated, after["node"])
+    if not verified:
+        segments.set_owned(owner)
+        reason = check["message"] + " " if not after else ""
+        check.update(outcome="unknown", message=reason + t("api.admin.unverified"))
+        return _result(calls)
+    if node_change:
+        segments.set_owned(owner, created if operation == "create" else None)
+        segments.select(raw_after, after, owner)
+        if operation == "create":
+            values = segments.added_ranges(created, values)
+        after.update(value="\n".join(values), values=values)
+        check["message"] = t("api.admin.created") if operation == "create" else t("api.admin.removed")
+        return _result(calls, after)
+
+    target.update(after["node"])
+    if len(path) == 1:
+        root["nodes"] = [raw_after if n["name"] == segments.TARGET else n for n in root["nodes"]]
+        if data["can_remove"]:
+            segments.set_owned(owner, raw_after)
+        segments.select(root, data, owner)
+    data["range_count"] += len(values) if operation == "add" else -len(values)
+    if operation == "add":
+        values = segments.added_ranges(target, values)
+    data.update(value="\n".join(values), values=values)
+    check["message"] = t("api.admin.added") if operation == "add" else t("api.admin.deleted")
+    return _result(calls, data)
 
 
 # ─── Web API ────────────────────────────────────────────

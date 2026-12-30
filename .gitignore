@@ -26,6 +26,7 @@
 *.pid
 
 # Local tooling, generated packages and working notes
+/dist/
 __pycache__/
 *.py[cod]
 .venv/

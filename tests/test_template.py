@@ -5,9 +5,10 @@ import re
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fsc_web_demo import __version__
+from fsc_web_demo.i18n import use_language
 from fsc_web_demo.template import render_setup_redirect
 from fsc_web_demo.views import (page_setup, page_scenario1_request, page_scenario1_admin,
-                                page_security_event, page_host_query)
+                                page_security_event, page_host_query, page_network_segments)
 
 
 def sample(**values):
@@ -52,16 +53,59 @@ def test_dex_only_and_fixed_lists():
     assert "demo_list_names" not in page_setup(sample())
 
 
+def test_network_tree_requires_only_admin_api():
+    for data in (dict(active=None), sample()):
+        html = page_network_segments(data)
+        assert 'href="/setup"' in html and 'id="refresh-segments"' not in html
+        assert 'id="segment-add"' not in html and 'id="segment-confirm"' not in html
+        assert 'id="segment-cidr"' not in html and 'id="segment-remove"' not in html
+    admin = sample(adminapi_username="admin-hidden", adminapi_password_set=True, dexapi_password_set=False)
+    for lang, title in (("zh-CN", "网络网段管理"), ("en", "Network Segments")):
+        with use_language(lang):
+            for view in (page_setup, page_security_event, page_host_query, page_scenario1_request):
+                assert f'href="/demo/network-segments">{title}' in view(admin)
+            html = page_network_segments(admin)
+            assert f'aria-current="page">{title}' in html and 'id="segment-tree"' in html
+            assert 'id="refresh-segments"' in html and 'id="log-panel"' in html
+            assert "admin-hidden" not in html
+            assert re.search(r'<div id="segment-confirm"[^>]* hidden>', html)
+            assert '<pre class="segment-ranges"></pre>' in html
+            assert ('>取消</button>' if lang == "zh-CN" else '>Cancel</button>') in html
+
+
+def test_network_demo_node_uses_one_batch_form_above_tree():
+    admin = sample(adminapi_password_set=True)
+    for lang, hint, create, add, remove in (
+        ("zh-CN", "每行一个网段", "创建演示节点并添加网段", "添加网段", "删除演示节点及网段"),
+        ("en", "one subnet per line", "Create demo node and add subnets", "Add subnets", "Delete demo node and subnets"),
+    ):
+        with use_language(lang):
+            html = page_network_segments(admin)
+            assert '<div id="segment-controls" hidden>' in html
+            assert html.index('id="segment-add"') < html.index('id="segment-tree"')
+            form = html.split('<form id="segment-add"', 1)[1].split("</form>", 1)[0]
+            assert form.count("<textarea") == 1 and form.count('type="submit"') == 1
+            assert 'id="segment-create"' not in html
+            assert "Demo-IPAM · IPv4 CIDR" in form and hint in form
+            assert re.search(r'<textarea id="segment-cidr" name="value"[^>]* required></textarea>', form)
+            assert 'placeholder="10.0.0.0/26&#10;10.0.0.64/26"' in form
+            assert f'data-create="{create}" data-add="{add}"' in form
+            assert re.search(fr'<button type="button" id="segment-remove"[^>]* hidden>{remove}</button>', form)
+
+
 def test_setup_page_escapes_saved_values():
     data = sample(name='"><script>alert(1)</script>', webapi_username='" onfocus="alert(1)',
                   dexapi_username='<dex>', dexapi_summary='<测试成功>', dexapi_tested_at="2026-01-01",
-                  webapi_password="never-render-this", dexapi_password="never-render-that")
+                  webapi_password="never-render-this", dexapi_password="never-render-that",
+                  adminapi_username="<api-admin>", adminapi_password_set=True, adminapi_password="never-render-admin")
     html = page_setup(data)
     assert '"><script>alert(1)</script>' not in html
     assert '" onfocus="alert(1)' not in html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html and "&lt;dex&gt;" in html
     assert "&lt;测试成功&gt;" in html and "2026-01-01" in html
-    assert "never-render" not in html and html.count('type="password"') == 2
+    assert "never-render" not in html and html.count('type="password"') == 3
+    assert 'name="adminapi_username" value="&lt;api-admin&gt;"' in html
+    assert 'name="adminapi_password"' in html and "&lt;api-admin&gt;" not in page_setup(data, new=True)
 
 
 def test_new_environment_is_blank_and_carries_context():
@@ -80,6 +124,7 @@ def test_connection_tests_only_show_live_controls():
         html = page_setup(data, new=new)
         assert html.count('data-action="/api/setup/test-webapi"') == 1
         assert html.count('data-action="/api/setup/test-dexfsapi"') == 1
+        assert html.count('data-action="/api/setup/test-adminapi"') == 1
         assert 'disabled>测试' not in html
         assert "自动检查四个演示列表" in html and "测试 MAC" in html and "触发策略" in html
         for removed in ('name="description"', 'type="checkbox"', "save_details", "check_lists", "测试历史", "7 天", "list-checks"):
@@ -183,7 +228,7 @@ def test_walkthrough_and_preview_controls():
     assert '<body data-environment-id="0" data-environment-version="0">' in no_env
     assert "data-history" not in no_env
     for page in (setup, no_env):
-        for service in ("webapi", "dexapi"):
+        for service in ("webapi", "dexapi", "adminapi"):
             assert page.count(f'data-preview="{service}"') == 1
         assert "未发送" in page
 
@@ -211,7 +256,6 @@ def test_pages_use_local_assets():
 
 
 if __name__ == "__main__":
-    from fsc_web_demo.i18n import use_language
     with use_language("zh-CN"):
         for name, fn in list(globals().items()):
             if name.startswith("test_"):

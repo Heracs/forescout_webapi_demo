@@ -1,5 +1,6 @@
 """在内存中走完整的 HTTP 路由，不监听端口或访问业务库。"""
 import json
+import runpy
 import sqlite3
 import sys
 import tempfile
@@ -114,6 +115,90 @@ def test_second_instance_stops_before_initialization():
             server.start_server("127.0.0.1", 0)
         init.assert_not_called()
         listener.assert_not_called()
+
+
+def test_database_path_is_local_and_preserves_orphan_checks():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        package = root / "fsc_web_demo"
+        default = package / "data" / "demo.sqlite3"
+        adjacent = root / "data" / default.name
+        assert config._database_path(package) == default and not default.parent.exists()
+        adjacent.parent.mkdir()
+        adjacent.touch()
+        assert config._database_path(package) == adjacent  # The upgrade ZIP has no README.
+        default.parent.mkdir(parents=True)
+        assert config._database_path(package) == adjacent
+        default.touch()
+        assert config._database_path(package) == default
+        for path in (default, adjacent):
+            path.unlink()
+            for suffix in ("-wal", "-shm", "-journal"):
+                orphan = Path(str(path) + suffix)
+                orphan.touch()
+                assert config._database_path(package) == path
+                with patch.object(config, "DB_PATH", str(path)), TestCase().assertRaises(RuntimeError):
+                    storage.init_db()
+                assert not path.exists() and orphan.exists()
+                orphan.unlink()
+        assert config._database_path(package) == default
+
+
+def test_root_database_link_does_not_trigger_fresh_install():
+    if sys.platform == "win32":  # Creating a symbolic link may require administrator rights.
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        package = root / "fsc_web_demo"
+        linked = root / "data" / "demo.sqlite3"
+        linked.parent.mkdir()
+        linked.symlink_to(root / "missing.sqlite3")
+        chosen = config._database_path(package)
+        assert chosen == linked
+        with patch.multiple(config, DB_PATH=str(chosen), DB_DIR=str(chosen.parent)), \
+                TestCase().assertRaisesRegex(RuntimeError, "符号链接"), storage.instance_lock():
+            storage.init_db()
+        assert not package.exists() and not linked.exists()
+
+
+def test_overwrite_restart_reuses_accounts_and_active_environment():
+    for directory in ("fsc_web_demo/data", "data"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            package = root / "fsc_web_demo"
+            package.mkdir()
+            path = root / directory / "demo.sqlite3"
+            form = dict(environment("乙", 1, 1), adminapi_username="reader", adminapi_password="test-only")
+            mapping = dict(risk="Demo_A", source="Demo_B", threat="Demo_C")
+            with patch.multiple(config, DB_DIR=str(path.parent), DB_PATH=str(path)):
+                storage.init_db()
+                post("/setup/save", urlencode(environment()).encode())
+                post("/setup/save", urlencode(form).encode())
+                with storage.connection(write=True) as db:
+                    storage.set_event_mapping(db, 2, mapping)
+                    before = list(db.iterdump())
+
+            # Overlay a new program file, then let its location determine the lock and DB.
+            module = package / "config.py"
+            module.write_bytes(Path(config.__file__).read_bytes())
+            loaded = runpy.run_path(str(module))
+            assert Path(loaded["DB_PATH"]) == path and Path(loaded["DB_DIR"]) == path.parent
+            with patch.multiple(config, DB_DIR=loaded["DB_DIR"], DB_PATH=loaded["DB_PATH"]), storage.instance_lock():
+                storage.init_db()
+                data = actions.page_data()
+                assert data["active"]["id"] == 2 and len(data["environments"]) == 2 and data["mapping"] == mapping
+                page = request("/setup", method="GET")[2].decode()
+                assert 'value="lab.invalid"' in page and (path.parent / ".instance.lock").exists()
+                with storage.connection() as db:
+                    assert list(db.iterdump()) == before
+                    saved = storage.get_environment(db, 2)
+                for service in ("webapi", "dexapi", "adminapi"):
+                    key = service + "_password"
+                    assert data["active"][key + "_set"] and key not in data["active"]
+                    assert form[service + "_username"] in page and form[key] not in page
+                    empty = dict(form, environment_id="2", version="1", **{key: ""})
+                    values = actions.resolve_credentials(empty, saved, service)
+                    assert security.deobfuscate(values[key]) == form[key]
 
 
 def test_one_connection_and_no_secrets_per_page():
@@ -558,6 +643,166 @@ def test_webapi_fields_are_visible_but_not_archived():
         assert actions.page_data()["active"]["webapi_summary"] == result["message"]
         with storage.connection() as db:
             assert not db.execute("SELECT 1 FROM api_logs").fetchone()
+
+
+def test_network_segments_read_only_http_flow():
+    page, api = "/demo/network-segments", "/api/scenario/network-segments"
+    form = dict(name="Lab", server="lab.invalid", active_id=0, active_version=0, environment_id=0,
+                version=0, adminapi_username="lab-reader", adminapi_password="test-only")
+    login = response(b'{"access_token":"opaque-only"}')
+    tree = response(b'{"node":{"name":"Root","nodes":[{"name":"Lab A","ranges":["192.168.1.0/24"]}]}}')
+    with database(), patch.object(security, "https_request", side_effect=[login, tree] * 3) as send:
+        assert b'id="refresh-segments"' not in request(page, method="GET")[2]
+        assert post("/setup/save", urlencode(form).encode())["success"]
+        html = request(page, method="GET")[2]
+        assert b'id="refresh-segments"' in html and b"lab-reader" not in html
+        preview = read_api("/api/preview/adminapi")
+        assert all(not c["sent"] for c in preview["api_calls"])
+        post(api, expected=409)
+        post(api, b"action=update", 400, **ENV_HEADERS)
+        post(api + "/delete", expected=404, **ENV_HEADERS)
+        send.assert_not_called()
+
+        form.update(active_id=1, active_version=1, environment_id=1, version=1, adminapi_password="")
+        tested = post("/api/setup/test-adminapi", urlencode(form).encode())
+        assert tested["success"] and tested["data"]["persisted"]
+        for lang in ("en", "zh-CN"):
+            result = post(api, Cookie="fsc_lang=" + lang, **ENV_HEADERS)
+            assert result["success"] and result["data"]["node_count"] == 2
+            assert result["data"]["range_count"] == 1 and result["data"]["node"]["nodes"][0]["name"] == "Lab A"
+            assert ("Network tree loaded" if lang == "en" else "已读取网络树") in result["message"]
+            assert not any(secret in str(result) for secret in ("opaque-only", "lab-reader", "test-only"))
+        assert [call.args[1:3] for call in send.call_args_list] == [
+            ("POST", "/fsum/oauth2.0/token"), ("GET", "/adminapi/segments")] * 3
+        with storage.connection() as db:
+            dump = "\n".join(db.iterdump())
+            assert not any(value in dump for value in ("Lab A", "192.168.1.0/24", "opaque-only", "test-only"))
+
+
+def test_segment_changes_require_preview_and_current_environment():
+    api = "/api/scenario/network-segments"
+    change = b"operation=add&value=10.0.0.0%2F24"
+    confirmed = change + b"&revision=" + b"a" * 64
+    with database(), patch.object(security, "https_request") as send:
+        post("/setup/save", urlencode(environment()).encode())
+        post(api + "/confirm", confirmed, 400, **ENV_HEADERS)  # No Admin API account
+        post(api + "/preview", change, 409)
+        post(api + "/confirm", confirmed, 409, **{**ENV_HEADERS, "X-Environment-Version": "2"})
+        post(api + "/confirm", confirmed, 403, Origin="https://elsewhere.invalid", **ENV_HEADERS)
+        for body in (confirmed, change + b"&name=other", b"operation=put&value=abc",
+                     b"operation=delete&value=", b"value=abc", change + b"&operation=delete",
+                     b"operation=create", b"operation=create&value=", b"operation=remove&value=",
+                     b"operation=create&nodes=[]", b"operation=remove&name=Other"):
+            post(api + "/preview", body, 400, **ENV_HEADERS)
+        for body in (change, change + b"&revision=", confirmed + b"&node=other", confirmed + b"&server=other"):
+            post(api + "/confirm", body, 400, **ENV_HEADERS)
+        with actions.write_lock:
+            post(api + "/confirm", confirmed, 409, **ENV_HEADERS)
+        send.assert_not_called()
+
+
+def test_demo_node_http_batch_lifecycle():
+    api = "/api/scenario/network-segments"
+    root = dict(name="*root", nodes=[dict(name="Office", description="Lab", ranges=["192.168.1.0/24"])])
+    networks = [f"10.0.0.{start}/27" for start in (0, 64, 128, 192)]
+    spans = [f"10.0.0.{start}-10.0.0.{start + 31}" for start in (0, 64, 128, 192)]
+    current = root
+    writes = []
+
+    def simulate(server_name, method, path, headers, body, timeout, pin):
+        nonlocal current
+        if method == "POST":
+            return response(b'{"access_token":"opaque-only"}')
+        if method == "GET":
+            node = current if path == "/adminapi/segments" else current["nodes"][-1]
+            return response(json.dumps({"node": node}).encode())
+        assert method == "PUT" and path == "/adminapi/segments" and actions.write_lock.locked()
+        writes.append(json.loads(body))
+        current = after
+        return response(b'{"warnings":[]}')
+
+    with database(), patch("time.sleep"), patch.object(security, "https_request", side_effect=simulate):
+        post("/setup/save", urlencode(dict(environment(), adminapi_username="lab-reader",
+                                           adminapi_password="test-only")).encode())
+        for index, (op, selected, remaining, sent) in enumerate((
+                ("create", networks[:2], spans[:2], networks[:2]),
+                ("add", networks[2:], spans, spans[:2] + networks[2:]),
+                ("delete", spans[::2], spans[1::2], spans[1::2]),
+                ("remove", spans[1::2], [], []))):
+            form = dict(operation=op)
+            if op != "remove":
+                form["value"] = "\r\n".join(selected)
+            after = dict(root, nodes=root["nodes"] + [dict(name="Demo-IPAM", ranges=remaining)]) if remaining else root
+            post(api + "/confirm", urlencode(form).encode(), 400, **ENV_HEADERS)
+            preview = post(api + "/preview", urlencode(form).encode(), **ENV_HEADERS)
+            assert preview["success"] and not preview["api_calls"][-1]["sent"]
+            assert preview["data"]["values"] == selected and len(writes) == index
+            form["revision"] = preview["data"]["revision"]
+            post(api + "/confirm", urlencode(dict(form, value="")).encode(), 400, **ENV_HEADERS)
+            post(api + "/confirm", urlencode(form).encode(), 409,
+                 **{**ENV_HEADERS, "X-Environment-Id": "2"})
+            stale = post(api + "/confirm", urlencode(dict(form, revision="0"*64)).encode(), **ENV_HEADERS)
+            assert not stale["success"] and len(writes) == index
+            result = post(api + "/confirm", urlencode(form).encode(), **ENV_HEADERS)
+            assert result["success"] and len(writes) == index + 1
+            expected = dict(name="Demo-IPAM", nodes=[], ranges=sent)
+            if op == "create":
+                expected = dict(root, nodes=root["nodes"] + [expected])
+            elif op == "remove":
+                expected = root
+            assert writes[-1] == expected == json.loads(preview["api_calls"][-1]["request"])
+            data = result["data"]
+            assert data["can_create"] == (op == "remove")
+            assert data["can_remove"] == data["editable"] == (op != "remove")
+            assert data["range_count"] == 1 + len(remaining) and data["node_count"] == len(after["nodes"]) + 1
+            for call in result["api_calls"] + preview["api_calls"]:
+                assert not any(s in call["copy_request"] + call["copy_response"] for s in ("Office", "192.168.1.0"))
+        assert current == root
+
+
+def test_segment_changes_http_roundtrip_and_readback():
+    api = "/api/scenario/network-segments"
+    cidr = "10.0.0.0/24"
+    original = {"name": "Demo-IPAM", "description": "Lab", "nodes": [], "ranges": ["192.168.1.0/24"]}
+    target = original.copy()
+    writes = []
+
+    def simulate(server_name, method, path, headers, body, timeout, pin):
+        if method == "POST":
+            assert path == "/fsum/oauth2.0/token"
+            return response(b'{"access_token":"test-token"}')
+        assert headers["Authorization"] == "Bearer test-token"
+        if method == "PUT":
+            assert path == "/adminapi/segments" and actions.write_lock.locked()
+            writes.append(json.loads(body))
+            target.update(writes[-1])
+            return response(b'{"warnings":[],"traceId":"local-only"}')
+        assert method == "GET" and path in ("/adminapi/segments", "/adminapi/segments/Demo-IPAM")
+        node = target if path.endswith("/Demo-IPAM") else {"name": "Root", "nodes": [target]}
+        return response(json.dumps({"node": node}).encode())
+
+    with database(), patch.object(security, "https_request", side_effect=simulate), patch("time.sleep"):
+        form = dict(environment(), adminapi_username="lab-reader", adminapi_password="fake-pass")
+        post("/setup/save", urlencode(form).encode())
+        for index, (operation, lang) in enumerate((("add", "en"), ("delete", "zh-CN"))):
+            headers = dict(ENV_HEADERS, Cookie="fsc_lang=" + lang)
+            fields = dict(operation=operation, value=cidr)
+            preview = post(api + "/preview", urlencode(fields).encode(), **headers)
+            assert preview["success"] and len(writes) == index
+            assert preview["api_calls"][-1]["outcome"] == "preview" and not preview["api_calls"][-1]["sent"]
+            fields["revision"] = preview["data"]["revision"]
+            result = post(api + "/confirm", urlencode(fields).encode(), **headers)
+            assert result["success"] and len(writes) == index + 1
+            assert result["data"]["node"]["nodes"] == [target] and result["data"]["value"] == cidr
+            assert writes[-1] == json.loads(preview["api_calls"][-1]["request"])
+            assert [c["method"] for c in result["api_calls"]] == ["POST", "GET", "GET", "PUT", "GET"]
+            assert ("Demo-IPAM" in result["message"]) and (("回读" in result["message"]) == (lang == "zh-CN"))
+            for secret in ("test-token", "fake-pass", "lab-reader", "local-only"):
+                assert secret not in str(result) and secret not in str(preview)
+        assert writes == [dict(original, ranges=original["ranges"] + [cidr]), original]
+        with storage.connection() as db:
+            dump = "\n".join(db.iterdump())
+            assert all(v not in dump for v in (cidr, "test-token", "Demo-IPAM", "fake-pass"))
 
 
 def test_invalid_preview_route_never_sends():

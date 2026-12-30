@@ -19,28 +19,37 @@ class ActionError(ValueError):
         self.data = data or {}
 
 
+_ACCOUNTS = {
+    "webapi": ("Web API", ("webapi_username",)),
+    "dexapi": ("DEX", ("dexapi_account", "dexapi_username")),
+    "adminapi": ("Admin API", ("adminapi_username",)),
+}
+
+
 def saved_password(env, service):
     if not env[service + "_username"] or not env[service + "_password"]:
-        raise ActionError(t("env.web_required") if service == "webapi" else t("env.dex_required"))
+        raise ActionError(t({"webapi": "env.web_required", "dexapi": "env.dex_required",
+                             "adminapi": "env.admin_required"}[service]))
     try:
         return deobfuscate(env[service + "_password"])
     except ValueError:
         raise ActionError(t("env.password_unavailable")) from None
 
 
-# DEX 写入与环境变更共用一把锁。忙时直接提示，不让旧操作排队。
+# 外部写入与环境变更共用一把锁。忙时直接提示，不让旧操作排队。
 write_lock = threading.Lock()
+_segment_lock = threading.Lock()
 
 
 @contextmanager
-def _exclusive_write(context=None, rid=None):
-    if not write_lock.acquire(blocking=False):
+def _exclusive_write(context=None, rid=None, *, lock=write_lock):
+    if not lock.acquire(blocking=False):
         data = request_status(context, rid)["data"] if rid is not None else None
         raise ActionError(t("env.busy"), 409, data)
     try:
         yield
     finally:
-        write_lock.release()
+        lock.release()
 
 
 def normalize_server(value):
@@ -62,10 +71,7 @@ def normalize_server(value):
 
 
 def _account(form, current, service, server, saving):
-    label, fields = {
-        "webapi": ("Web API", ("webapi_username",)),
-        "dexapi": ("DEX", ("dexapi_account", "dexapi_username")),
-    }[service]
+    label, fields = _ACCOUNTS[service]
     account = {key: form.get(key, "").strip() for key in fields}
     key = service + "_password"
     password = form.get(key, "")
@@ -90,7 +96,7 @@ def _account(form, current, service, server, saving):
 
 
 def resolve_credentials(form, current, service=None):
-    """指定一组做独立测试；保存时同时处理两组。返回值含混淆密码，仅供后端使用。"""
+    """独立测试一组账号，保存时处理全部账号。返回值含混淆密码，仅供后端使用。"""
     current = current or {}
     server = normalize_server(form.get("server", ""))
     values = {"server": server}
@@ -103,13 +109,13 @@ def resolve_credentials(form, current, service=None):
         if current.get("has_records") or current.get("has_cleanup"):
             raise ActionError(t("env.server_locked"), 409)
         values["cert_fingerprint"] = ""
-    for group in ("webapi", "dexapi"):
+    for group in _ACCOUNTS:
         account = _account(form, current, group, server, saving=True)
         values.update(account)
         if changed or any(current.get(k) != v for k, v in account.items()):
             values[group + "_summary"] = ""
             values[group + "_tested_at"] = ""
-    if not (values["webapi_password"] or values["dexapi_password"]):
+    if not any(values[group + "_password"] for group in _ACCOUNTS):
         raise ActionError(t("env.account_required"))
     return values
 
@@ -196,7 +202,8 @@ def page_data(include_requests=False):
         requests = []
         if active:
             active.update(next(e for e in environments if e["id"] == env_id))
-            for key in ("webapi_password", "dexapi_password"):
+            for service in _ACCOUNTS:
+                key = service + "_password"
                 active[key + "_set"] = bool(active.pop(key))
             if include_requests:
                 requests = storage.get_requests(db, env_id)
@@ -218,7 +225,7 @@ def _test_environment(form):
 
 
 def test_connection(service, form):
-    if service not in ("webapi", "dexapi"):
+    if service not in _ACCOUNTS:
         raise ActionError(t("env.unknown_test"))
     # 一次 DEX 测试使用同一套表单参数。网络调用期间不持有数据库连接。
     with _exclusive_write() if service == "dexapi" else nullcontext():
@@ -230,6 +237,8 @@ def test_connection(service, form):
         password = deobfuscate(values[service + "_password"])
         if service == "webapi":
             result = forescout.test_webapi(server, values["webapi_username"], password, fingerprint=pin)
+        elif service == "adminapi":
+            result = forescout.admin_segments(server, values["adminapi_username"], password, fingerprint=pin)
         else:
             args = (server, values["dexapi_account"], values["dexapi_username"], password)
             result = forescout.test_fsapi_auth(*args, fingerprint=pin)
@@ -246,6 +255,21 @@ def test_connection(service, form):
             env_id = current["id"] if saved else None
             data["checks"] = [_check_list(env_id, name, args, pin, result["api_calls"])
                               for name in config.DEMO_LISTS]
+        return result
+
+
+def network_segments(context, **change):
+    """网段操作互斥，避免迟到的读树清除刚验证的归属。仅确认期间禁止切换环境。"""
+    with _exclusive_write(lock=_segment_lock), _exclusive_write() if "revision" in change else nullcontext():
+        with storage.connection() as db:
+            env = check_context(db, context)
+            if not env:
+                raise ActionError(t("api.environment_required"))
+        result = forescout.admin_segments(env["server"], env["adminapi_username"],
+                                          saved_password(env, "adminapi"), fingerprint=env["cert_fingerprint"],
+                                          scope=(env["id"], env["version"]), **change)
+        with storage.connection() as db:
+            check_context(db, context)
         return result
 
 
@@ -379,7 +403,7 @@ def _confirm(row, form):
 
 
 def preview(context, kind):
-    if kind not in ("webapi", "dexapi"):
+    if kind not in _ACCOUNTS:
         raise ActionError(t("registration.preview"))
     with storage.connection() as db:
         check_context(db, context)

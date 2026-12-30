@@ -1,6 +1,6 @@
 # Forescout API 技术指南与集成实践
 
-**v1.4.0** · [English](api-guide.md) | 简体中文 · [快速启动](../README.zh-CN.md) · [操作手册](operation-manual.zh-CN.md)
+**v1.5.0** · [English](api-guide.md) | 简体中文 · [快速启动](../README.zh-CN.md) · [操作手册](operation-manual.zh-CN.md)
 
 ## 先从客户的问题选择接口
 
@@ -11,9 +11,9 @@
 | 告警 IP 对应哪台设备？ | Web API，JWT | `GET /api/hosts/ip/{ip}` | 设备身份及当前账号可见的属性 |
 | NDR 如何向策略提供风险信号？ | DEX 账号，Basic | `POST /fsapi/niCore/Hosts` | 属性写入或清除的处理回执 |
 | 设备联网前能否预登记？ | DEX 账号，Basic | `POST /fsapi/niCore/Lists` | 列表成员变更的处理回执 |
-| IPAM 能否读取网络树？ | Admin API 专用账号，OAuth | `GET /adminapi/segments` | 已配置的网段结构，仅作研究说明 |
+| IPAM 如何分配或回收网段？ | Admin API 专用账号，OAuth | `GET` 和 `PUT /adminapi/segments` | 增删节点后回读整树，增删范围后回读演示叶节点 |
 
-示例使用虚拟数据，省略无关字段。Demo 服务端通过 HTTPS 443 访问 Forescout，路径大小写需保持一致。两个新增查询均已在发布前通过实验环境实机验证。DEX 示例依据此前实验环境记录及本轮模拟回归。请按现场插件版本和权限复核。
+示例使用虚拟数据，省略无关字段。Demo 服务端通过 HTTPS 443 访问 Forescout，路径大小写需保持一致。实测结论对应特定实验环境，请按现场插件版本和权限复核。
 
 ### 先分清本机请求和产品请求
 
@@ -165,26 +165,66 @@ Authorization: <JWT>
 
 **测试 DEX** 先发送含空 `<LISTS/>` 的 `add_list_values`。实测成功回执报告 0 个列表。这一步没有目标成员，无需预先创建自定义属性或列表。同一按钮随后以临时 MAC 检查四个专用列表，确认添加后才删除。测试值删除收到 HTTP 200 和 `FSAPI_OK` 即显示成功，除非回执与请求的操作、列表或 MAC 冲突。这些探测可能触发策略。缺失列表只影响对应的 MAC 场景。
 
-## Admin API · 网络树研究
+## Admin API · 网段分配与回收
 
-本节仅说明可行性。Demo 不提供 Admin 账号表单或网段操作。使用独立的 Admin API 身份。[Forescout Admin API 命令参考](https://docs.forescout.com/modules-plugins/core-extensions/admin-api-plugin/admin-api-plugin/command-reference-link.html)说明 OAuth 令牌和网段接口。客户端参数及更新间隔请按现场版本核对。
+使用独立的 Admin API 账号。以下 OAuth 客户端 ID 已在实验环境验证，请核对现场配置。
 
-```text
+```http
 POST /fsum/oauth2.0/token
-grant_type=password, client_id=<client>, username=<user>, password=<password>
-→ access_token=<redacted>
+Content-Type: application/x-www-form-urlencoded
 
-GET /adminapi/segments
-GET /adminapi/segments/Lab
+grant_type=password&client_id=fs-oauth-client&username=<url-encoded-user>&password=<url-encoded-password>
+```
+
+后续网段请求使用返回的 `access_token`，加上 `Bearer` 前缀。「测试 Admin API」及「刷新网络树」通过 `GET /adminapi/segments` 读取整树。GET 回执将网络树放在 `node` 中。PUT 直接提交网段对象，去掉 `node` 外层和响应元数据。顶层的 `name` 决定更新范围。参见 [Admin API 命令参考](https://docs.forescout.com/modules-plugins/core-extensions/admin-api-plugin/admin-api-plugin/command-reference-link.html)。
+
+| 操作 | `PUT /adminapi/segments` 顶层的 `name` | 提交和核对的内容 |
+|---|---|---|
+| 创建或清理演示节点 | `*root` | 提交当前完整网络树。在根节点的 `nodes` 中加入带首批网段的 `Demo-IPAM`，或移除本次创建的节点及剩余范围。回读整树核对 |
+| 批量分配或回收网段 | `Demo-IPAM` | 提交完整叶节点，在 `ranges` 中追加一批网段或移除勾选的范围。回读核对描述和全部范围 |
+
+**提交根节点时，遗漏的节点可能被删除。** Demo 在预览时读取整树，确认时重新读取。若整树发生变化，节点操作会中止。请避免其他客户端同时修改网络树。参见 [Forescout 网络树更新说明](https://docs.forescout.com/modules-plugins/core-extensions/admin-api-plugin/admin-api-plugin/important-information-about-updating-the-segments-tree-with-put-segments.htm)。
+
+若要建节点时同时添加两个网段，将下面的对象追加到刚读到的根节点 `nodes` 数组。Demo 用一次 PUT 提交更新后的完整网络树。下方只展示新增的子节点。
+
+```json
+{"name":"Demo-IPAM","nodes":[],"ranges":["10.0.0.0/26","10.0.0.64/26"]}
+```
+
+实测中，读取整树和指定子树时，空叶节点都只返回 `{"name":"Demo-IPAM"}`，空数组 `nodes` 和 `ranges` 可能被省略。增删地址范围前，还要按名称读取演示叶节点。
+
+```http
+GET /adminapi/segments/Demo-IPAM
 Authorization: Bearer <access_token>
+Accept: application/json
 ```
 
 ```json
-{"node":{"name":"Lab","nodes":[],"ranges":["192.168.1.100-192.168.1.110"]}}
+{"node":{"name":"Demo-IPAM","description":"Office","nodes":[],"ranges":["192.168.1.100-192.168.1.110"]}}
 ```
 
-读取整树或指定子树，沿 `node.nodes` 查看子节点，在 `ranges` 中查看地址范围。此前实机读取过两种范围，并通过 `PUT /adminapi/segments` 在已有空叶节点添加和移除地址范围，最终整树与原内容一致。更新应按替换指定子树处理，提交不完整可能丢失已有配置。未验证树节点的新建、删除或最短强制更新间隔。
+下例用一次 PUT 向已有演示节点追加两个未占用的网段，保留原地址范围和描述。
+
+```http
+PUT /adminapi/segments
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{"name":"Demo-IPAM","description":"Office","nodes":[],"ranges":["192.168.1.100-192.168.1.110","10.0.0.0/26","10.0.0.64/26"]}
+```
+
+预览时不发送 PUT。如果新增网段因匹配敏感值而无法完整回读，Demo 会在写入前提示并阻止整批提交。仅与服务器 IP 前缀相同不会触发脱敏。
+
+确认后先复核目标再写入。PUT 返回 HTTP 200 后，若响应含 `warnings` 数组，页面展示告警数量，最终以随后的 GET 回读为准。
+
+此前实机测试中，提交 `10.0.0.0/24` 后，GET 返回 `10.0.0.0-10.0.0.255`。两种写法表示同一个地址范围。Demo 按首尾地址核对，回收时从最新的 `ranges` 中移除回读到的那一项。
+
+[原厂文档中的默认间隔](https://docs.forescout.com/modules-plugins/core-extensions/admin-api-plugin/admin-api-plugin/change-admin-api-command-request-rate-limits.htm)为网段读取 1 秒、更新 300 秒，现场配置可能不同。
+
+**RC3 实机结果**　测试前已有一个空的 `Demo-IPAM`。前两次 PUT 各添加两个 /27 子网。第三次 PUT 从两批中各回收一个子网，随后 GET 只返回未勾选的两个范围。第四次 PUT 回收剩余两条，连续两次独立读取确认整树恢复到初始状态，原有空节点完整保留。创建节点并添加首批网段、连同剩余范围清理节点这两步已在隔离模拟环境验证。
+
+**正式版验证范围**　本轮仅使用模拟 Admin API 响应，正式版实机验证待补测。
 
 ## 遇到差异时
 
-收到 401 或 403 时，核对该接口对应的账号、令牌和权限。HTTP 成功但 XML 业务状态异常时，检查事务和业务码。写请求超时后先确认目标状态，再决定是否重试。遇到版本差异时，结合[Forescout 文档中心](https://docs.forescout.com/)对应版本的 Web API 或 Data Exchange Plugin 配置指南，逐项对照现场请求、实际回执和回读结果。
+收到 401 或 403 时，核对该接口对应的账号、令牌和权限。HTTP 成功但 XML 业务状态异常时，检查事务和业务码。写请求超时后先确认目标状态，再决定是否重试。遇到版本差异时，结合[Forescout 文档中心](https://docs.forescout.com/)对应版本的 Web API、Data Exchange 或 Admin API 插件指南，逐项对照现场请求、实际回执和回读结果。

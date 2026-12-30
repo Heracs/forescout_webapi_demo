@@ -75,7 +75,7 @@ body:has(#inspector.is-expanded) { overflow: hidden; }
 /* 表单与环境 */
 .form-group { margin-bottom: 12px; }
 .form-group label { display: block; font-weight: 600; margin-bottom: 4px; }
-.form-group input, select, .field-search input, .copy-fallback {
+.form-group input, .form-group textarea, select, .field-search input, .copy-fallback {
     min-width: 0; width: 100%; background: white; border: 1px solid #b8c8d7; border-radius: 6px; padding: 7px 10px;
 }
 .form-group input:read-only { background: var(--soft); }
@@ -107,11 +107,11 @@ body:has(#inspector.is-expanded) { overflow: hidden; }
 #pending-cleanups .btn { margin-top: 6px; }
 
 /* 终端属性演示 */
-.address-mode, .event-address { display: flex; align-items: center; gap: 12px; }
+.address-mode, .address-row { display: flex; align-items: center; gap: 12px; }
 .address-mode label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
 .address-mode input { accent-color: var(--accent); }
 .address-mode label:has(:disabled), #event-form small { color: var(--muted); font-weight: 400; }
-.event-address button { flex: none; }
+.address-row button { flex: none; }
 #event-form > h2, #event-config { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
 #event-form input:disabled { background: var(--soft); }
 #event-location:not(:empty) { color: var(--accent); }
@@ -122,6 +122,27 @@ body:has(#inspector.is-expanded) { overflow: hidden; }
 #event-mapping select { margin-bottom: 5px; }
 #event-actions .btn { padding-inline: 12px; }
 #event-actions [data-event="query"] { color: var(--accent); }
+
+/* 网络树 */
+#segment-cidr { display: block; resize: vertical; font: 13px/1.6 var(--mono); }
+.segment-ranges { margin-top: 6px; max-height: 10rem; overflow: auto; white-space: pre-wrap;
+                  overflow-wrap: anywhere; font: 13px/1.6 var(--mono); }
+.segment-ranges:empty { display: none; }
+#segment-tree { overflow-x: auto; }
+#segment-tree details { min-width: 12em; }
+#segment-tree details details { margin-left: 12px; padding-left: 8px; border-left: 1px solid var(--line); }
+#segment-tree summary { padding: 8px; border-radius: 6px; font-weight: 600; }
+#segment-tree summary::marker { color: var(--accent); }
+#segment-tree summary span { display: inline-block; margin-left: 10px; color: var(--muted); font-size: 12px; font-weight: 400; }
+#segment-tree summary:hover, #segment-tree details[open] > summary { background: var(--soft); }
+#segment-tree ul, #segment-tree p { margin: 6px 0 8px 22px; }
+#segment-tree ul { list-style: none; color: var(--accent); font: 13px/1.9 var(--mono); }
+#segment-tree li { overflow-wrap: anywhere; }
+#segment-tree label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+#segment-tree input { accent-color: var(--accent); }
+#segment-tree button { margin: 6px 0 0 22px; }
+.segment-added { animation: segment-added 4s; }
+@keyframes segment-added { 0%, 60% { background: #c4f4dc; } 100% { background: transparent; } }
 
 /* 终端查询 */
 #query-tabs .sub-tab { border-width: 0 0 3px; border-radius: 0; font-size: 14px; }
@@ -264,17 +285,17 @@ body:has(#inspector.is-expanded) { overflow: hidden; }
     #inspector:not(.is-expanded) .log-tabs { margin-block: 6px; }
     #inspector:not(.is-expanded) .log-code { padding-block: 6px; line-height: 1.45; }
 }
-@media (max-width: 1040px) {
+@media (max-width: 1200px) {
     .navbar { gap: 10px; padding: 0 14px; }
     .navbar-links > * { padding: 14px 8px; }
+}
+@media (max-width: 1040px) {
     .scenario-desc { align-items: flex-start; flex-direction: column; gap: 8px; }
     .split-main { padding: 12px; gap: 12px; }
     .card, .log-panel { padding: 14px; }
     .requests tr { padding: 9px; }
-}
-@media (max-width: 980px) {
     .navbar { flex-wrap: wrap; padding: 12px 14px 0; }
-    .navbar-links { order: 3; width: 100%; overflow-x: auto; }
+    .navbar-links { order: 3; width: 100%; flex-wrap: wrap; }
     .navbar-links > * { padding: 8px; }
 }
 @media (max-width: 850px) {
@@ -292,6 +313,7 @@ body:has(#inspector.is-expanded) { overflow: hidden; }
     .navbar-title { font-size: 15px; }
     .navbar-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); text-align: center; }
     .navbar-links > * { padding: 7px 4px; font-size: 13px; white-space: normal; }
+    .navbar-links > :last-child { grid-column: 1 / -1; }
     .log-entry summary, .log-panel { padding: 10px; }
     .log-body { padding: 0 10px 10px; }
     .log-switch button { padding: 4px 6px; }

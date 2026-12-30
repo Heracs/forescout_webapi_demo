@@ -1,6 +1,6 @@
 # Forescout API Integration Guide
 
-**v1.4.0** · English | [简体中文](api-guide.zh-CN.md) · [Quick start](../README.md) · [Operations manual](operation-manual.md)
+**v1.5.0** · English | [简体中文](api-guide.zh-CN.md) · [Quick start](../README.md) · [Operations manual](operation-manual.md)
 
 ## Choose the interface by the question
 
@@ -11,9 +11,9 @@
 | Who is behind an alert IP? | Web API, JWT | `GET /api/hosts/ip/{ip}` | Identity and collected properties visible to this account |
 | Can an NDR alert trigger a policy? | DEX account, Basic | `POST /fsapi/niCore/Hosts` | Processing of a property update or deletion |
 | Can a device be registered before it connects? | DEX account, Basic | `POST /fsapi/niCore/Lists` | Processing of a list member change |
-| Can IPAM read the network tree? | Admin API account, OAuth | `GET /adminapi/segments` | Network configuration. Research only |
+| How can IPAM assign or reclaim subnets? | Admin API account, OAuth | `GET` and `PUT /adminapi/segments` | Readback verifies node changes across the tree or range changes on the demo leaf |
 
-The examples use synthetic data and omit unrelated fields. The server calls Forescout over HTTPS on port 443. Keep path capitalization. Both searches were verified against a live lab system during release testing. DEX examples reflect earlier lab observations and simulated regression tests. Check permissions and plugin versions in each deployment.
+Examples use synthetic data and omit unrelated fields. The server calls Forescout over HTTPS on port 443. Keep path capitalization. Lab observations describe specific deployments. Verify permissions and plugin behavior at your site.
 
 ### First distinguish the local request
 
@@ -165,26 +165,66 @@ To remove the demo member, change the transaction type to `delete_list_values` a
 
 **Test DEX** first uses `add_list_values` with an empty `<LISTS/>`. The observed success receipt reported zero lists. This step has no target and needs no custom host property or list. The same button then tests four dedicated lists with temporary MACs. It deletes a test value only after a confirmed addition. HTTP 200 plus `FSAPI_OK` confirms that test deletion unless the receipt contradicts the requested operation, list or MAC. These probes can trigger policies. Missing lists affect the corresponding MAC scenario only.
 
-## Admin API · network segment research
+## Admin API · assign and reclaim subnets
 
-This section documents feasibility only. The demo has no Admin account form or network tree controls. Use a dedicated Admin API identity. The [Forescout Admin API command reference](https://docs.forescout.com/modules-plugins/core-extensions/admin-api-plugin/admin-api-plugin/command-reference-link.html) describes the OAuth token endpoint and segment resources. Follow the installed version for client settings and update intervals.
+Use a dedicated Admin API account. The lab accepted the OAuth client ID below. Check your installation’s client settings.
 
-```text
+```http
 POST /fsum/oauth2.0/token
-grant_type=password, client_id=<client>, username=<user>, password=<password>
-→ access_token=<redacted>
+Content-Type: application/x-www-form-urlencoded
 
-GET /adminapi/segments
-GET /adminapi/segments/Lab
+grant_type=password&client_id=fs-oauth-client&username=<url-encoded-user>&password=<url-encoded-password>
+```
+
+Use the returned `access_token` with the `Bearer` prefix on every segment request. **Test Admin API** and **Refresh tree** call `GET /adminapi/segments` to read the full tree. The GET response wraps the tree in `node`. PUT takes that segment object directly, without the `node` wrapper or response metadata. The top-level `name` determines the scope. [Admin API command reference](https://docs.forescout.com/modules-plugins/core-extensions/admin-api-plugin/admin-api-plugin/command-reference-link.html)
+
+| Change | Top-level `name` in `PUT /adminapi/segments` | Data to preserve and verify |
+|---|---|---|
+| Create or clean up the demo node | `*root` | Submit the full current tree. Append `Demo-IPAM` with the first batch of subnets to the root’s `nodes`, or remove the node created for this demo with its remaining ranges. Verify the full tree |
+| Assign or reclaim subnets in a batch | `Demo-IPAM` | Submit the complete leaf. Append the batch to `ranges` or remove the selected entries. Verify the description and all ranges |
+
+**Omitting nodes from a root PUT can delete them.** The demo reads the tree for the preview, reads it again on confirmation and stops a node change if the tree has changed. Avoid concurrent edits. [Forescout guidance on tree updates](https://docs.forescout.com/modules-plugins/core-extensions/admin-api-plugin/admin-api-plugin/important-information-about-updating-the-segments-tree-with-put-segments.htm)
+
+To create the node with two subnets, append the following object to the root’s current `nodes` array. The demo sends the complete updated tree in one PUT. This fragment shows only the new child.
+
+```json
+{"name":"Demo-IPAM","nodes":[],"ranges":["10.0.0.0/26","10.0.0.64/26"]}
+```
+
+In the lab, an empty leaf appeared as `{"name":"Demo-IPAM"}` in both the full tree and the named subtree. Empty `nodes` and `ranges` arrays may be omitted. For a range change, read the leaf by name as well.
+
+```http
+GET /adminapi/segments/Demo-IPAM
 Authorization: Bearer <access_token>
+Accept: application/json
 ```
 
 ```json
-{"node":{"name":"Lab","nodes":[],"ranges":["192.168.1.100-192.168.1.110"]}}
+{"node":{"name":"Demo-IPAM","description":"Office","nodes":[],"ranges":["192.168.1.100-192.168.1.110"]}}
 ```
 
-Read the root or the named subtree. Follow `node.nodes` for children and `ranges` for address ranges. Earlier lab testing read both scopes and used `PUT /adminapi/segments` to add and remove a range on an existing empty leaf. The final tree was compared with the original. Treat an update as replacement of the submitted subtree. An incomplete payload can lose existing content. Creating and deleting tree nodes and the minimum enforced update interval were not tested.
+This example adds two unused subnets to an existing demo node in one PUT, preserving the original range and description.
+
+```http
+PUT /adminapi/segments
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{"name":"Demo-IPAM","description":"Office","nodes":[],"ranges":["192.168.1.100-192.168.1.110","10.0.0.0/26","10.0.0.64/26"]}
+```
+
+Preview sends no PUT. If a new range matches a sensitive value that would be hidden on readback, the demo warns you and blocks the batch before writing. Sharing an IP prefix with the server alone does not trigger masking.
+
+Confirmation rechecks the target before writing. After HTTP 200 the demo reports the warning count if the response includes a `warnings` array. The subsequent GET verifies the result.
+
+In an earlier lab test, submitting `10.0.0.0/24` produced `10.0.0.0-10.0.0.255` in the GET response. Both spellings represent the same range. The demo compares the first and last addresses. When reclaiming the subnet, it removes the exact entry returned in the latest `ranges`.
+
+The [documented default intervals](https://docs.forescout.com/modules-plugins/core-extensions/admin-api-plugin/admin-api-plugin/change-admin-api-command-request-rate-limits.htm) are 1 second between segment reads and 300 seconds between updates. Site settings can differ.
+
+**RC3 lab results.** An empty `Demo-IPAM` already existed. Two PUTs added two /27 subnets each. A third PUT reclaimed one subnet from each batch. The next GET showed exactly the two unselected ranges. A fourth PUT reclaimed those two ranges. Two independent reads confirmed the full tree matched its initial state, including the original empty node. Creating a node with its first batch and removing it with its remaining ranges were tested in an isolated simulation.
+
+**Release verification.** Tests for this release used only simulated Admin API responses. Verification against a live Forescout server is pending.
 
 ## When responses differ
 
-A 401 or 403 calls for checking the account, token and permissions for that specific interface. If an XML status contradicts HTTP success, inspect the transaction and business code. After a timeout on a write, check the target before repeating it. For version differences, compare the exact request, product response and readback with the installed Web API or Data Exchange Plugin configuration guide in the [Forescout documentation portal](https://docs.forescout.com/).
+A 401 or 403 calls for checking the account, token and permissions for that specific interface. If an XML status contradicts HTTP success, inspect the transaction and business code. After a timeout on a write, check the target before repeating it. For version differences, compare the exact request, product response and readback with the installed Web API, Data Exchange or Admin API plugin guide in the [Forescout documentation portal](https://docs.forescout.com/).

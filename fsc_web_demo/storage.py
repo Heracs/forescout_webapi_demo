@@ -10,6 +10,7 @@ from . import config
 
 _ACTIVE_STATES = "('pending','processing','approved','unknown')"
 EVENT_KEYS = ("risk", "threat", "source")
+_ADMIN_TEXT = ("adminapi_username", "adminapi_password", "adminapi_summary", "adminapi_tested_at")
 _ENV_TEXT = (
     "name", "description", "server", "webapi_username", "webapi_password",
     "dexapi_account", "dexapi_username", "dexapi_password", "cert_fingerprint",
@@ -56,11 +57,36 @@ _SCHEMA = (
     )""",
 )
 
+# v1.0 只有一套连接。保留旧历史表，不把历史审批当作当前环境的登记。
+_V1_SCHEMA = (
+    "CREATE TABLE settings ( key TEXT PRIMARY KEY, value TEXT NOT NULL )",
+    """CREATE TABLE requests ( id INTEGER PRIMARY KEY AUTOINCREMENT, applicant TEXT NOT NULL,
+        department TEXT NOT NULL, mac_raw TEXT NOT NULL, mac_normalized TEXT NOT NULL,
+        list_name TEXT NOT NULL, purpose TEXT DEFAULT 'Demo测试', status TEXT DEFAULT 'pending',
+        created_at TEXT DEFAULT (datetime('now','localtime')), updated_at TEXT DEFAULT (datetime('now','localtime')) )""",
+    """CREATE TABLE api_logs ( id INTEGER PRIMARY KEY AUTOINCREMENT, request_id INTEGER,
+        action TEXT NOT NULL, details TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now','localtime')),
+        FOREIGN KEY (request_id) REFERENCES requests(id) )""",
+)
+_WITH_HISTORY = _SCHEMA[1:] + tuple(
+    sql.replace("requests", '"legacy_requests"').replace("api_logs", '"legacy_api_logs"')
+    for sql in _V1_SCHEMA
+)
+_INCOMPATIBLE = "无法确认数据库结构。请停服并备份整个 data 目录，核对旧库和 WAL 等关联文件。全新安装请使用新目录。"
+
+
+def _check_links(path):
+    files = [path.parent, path.parent / ".instance.lock", path]
+    files.extend(Path(str(path) + suffix) for suffix in config.DB_SIDECARS)
+    if any(file.is_symlink() for file in files):
+        raise RuntimeError("数据目录或数据库文件使用了符号链接，请停服并核对 data 目录及关联文件。")
+
 
 @contextmanager
 def instance_lock():
     """持有锁文件的 OS 锁至退出；锁文件留在目录中，不以其存在判定运行状态。"""
     directory = Path(config.DB_DIR)
+    _check_links(Path(config.DB_PATH))
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directory / ".instance.lock").open("a+b") as lock:
         try:
@@ -76,29 +102,77 @@ def instance_lock():
         yield
 
 
-def _check_schema(path):
-    # 只读检查主文件，不触发 WAL 回放或创建共享内存。新库在启用 WAL 前建表。
-    uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
-    error = "数据库结构不兼容，请在新目录启动，或停服并核对未删除登记后手动处理旧库及关联文件。"
+def _check_schema(db):
+    rows = db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'")
+    actual = {" ".join(row[0].split()) for row in rows}
+    for schema in (_SCHEMA, _V1_SCHEMA, _WITH_HISTORY):
+        if actual == {" ".join(sql.split()) for sql in schema}:
+            return schema
+    raise RuntimeError(_INCOMPATIBLE)
+
+
+def _existing_schema(path):
+    # immutable 会忽略已提交但尚未合并到主文件的 WAL。
+    wal = Path(str(path) + "-wal")
+    uri = path.resolve().as_uri() + "?mode=ro"
+    if not wal.exists() or not wal.stat().st_size:
+        uri += "&immutable=1"
     try:
         with closing(sqlite3.connect(uri, uri=True)) as db:
-            rows = db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'")
-            actual = {" ".join(row[0].split()) for row in rows}
+            return _check_schema(db)
     except sqlite3.Error as exc:
-        raise RuntimeError(error) from exc
-    if actual != {" ".join(sql.split()) for sql in _SCHEMA}:
-        raise RuntimeError(error)
+        raise RuntimeError(_INCOMPATIBLE) from exc
+
+
+def _upgrade_v1(db):
+    from .actions import normalize_server
+    from .security import deobfuscate
+
+    if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        raise RuntimeError(_INCOMPATIBLE)
+    old = dict(db.execute("SELECT key, value FROM settings"))
+    old.pop("demo_list_names", None)
+    if old.keys() - {"forescout_server", "webapi_username", "webapi_password", "dexapi_username", "dexapi_password"}:
+        raise RuntimeError(_INCOMPATIBLE)
+    if any(old.values()):
+        try:
+            values = dict(name="Forescout", server=normalize_server(old.get("forescout_server", "")))
+            for service in ("webapi", "dexapi"):
+                user, password = old.get(service + "_username", ""), old.get(service + "_password", "")
+                if not user and not password:
+                    continue
+                if not user or not deobfuscate(password):
+                    raise ValueError
+                if service == "dexapi":
+                    user, _, account = user.rpartition("@")
+                    if not user or not account:
+                        raise RuntimeError("旧版 DEX 用户名缺少 user@account 格式，请先核对原有配置。")
+                    values["dexapi_account"] = account
+                values[service + "_username"] = user
+                values[service + "_password"] = password
+        except ValueError:
+            raise RuntimeError("旧版连接配置不完整或已损坏，请先核对原有配置。") from None
+
+    db.execute("ALTER TABLE requests RENAME TO legacy_requests")
+    db.execute("ALTER TABLE api_logs RENAME TO legacy_api_logs")
+    for statement in _SCHEMA[1:]:
+        db.execute(statement)
+    if any(old.values()):
+        set_active(db, save_environment(db, values))
+        db.executemany("DELETE FROM settings WHERE key=?", [(key,) for key in old])
+    _check_schema(db)
 
 
 def init_db():
     """仅在启动时初始化目录和 WAL。既有数据库通过结构检查前不修改。"""
     path = Path(config.DB_PATH)
+    _check_links(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     new = not path.exists()
     if not new:
-        _check_schema(path)
-    elif any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
-        raise RuntimeError("缺少主数据库但存在关联文件，请在新目录启动或停服后手动核对。")
+        schema = _existing_schema(path)
+    elif any(Path(str(path) + suffix).exists() for suffix in config.DB_SIDECARS):
+        raise RuntimeError("缺少主数据库但存在关联文件。请停服并核对完整的 data 目录，不要单独删除关联文件。")
     path.parent.chmod(0o700)
     if new:
         path.touch(mode=0o600, exist_ok=False)
@@ -109,11 +183,22 @@ def init_db():
                 db.execute("BEGIN")
                 for statement in _SCHEMA:
                     db.execute(statement)
+        elif schema is _V1_SCHEMA:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                # 上次升级可能已提交到 WAL，主文件尚未同步。以事务内的实际结构为准。
+                if _check_schema(db) is _V1_SCHEMA:
+                    _upgrade_v1(db)
         if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise RuntimeError("无法开启 SQLite WAL 模式，请检查数据目录。")
         if not new:
-            # 兼容旧库的详情保留期限。新调用不再写详情，业务记录和摘要不变。
             with db:
+                # 只补全缺失的选择。显式停用、失效的选择及多个候选环境均须保留。
+                db.execute("""INSERT INTO settings (key, value)
+                              SELECT 'active_environment_id', min(id) FROM environments WHERE enabled=1
+                              HAVING count(*)=1 AND NOT EXISTS (
+                                  SELECT 1 FROM settings WHERE key='active_environment_id')""")
+                # 兼容旧库的详情保留期限。新调用不再写详情，业务记录和摘要不变。
                 db.execute("""UPDATE api_logs SET details=NULL WHERE details IS NOT NULL
                               AND datetime(created_at,'utc') <= datetime('now','-7 days')""")
 
@@ -169,11 +254,28 @@ def set_event_mapping(db, env_id, mapping):
         db.execute("DELETE FROM settings WHERE key=?", (key,))
 
 
+def _save_admin(db, env_id, values):
+    """Admin API 的四个字段按环境保存在 settings，沿用既有表结构。"""
+    for field in _ADMIN_TEXT:
+        if field in values:
+            key = f"{field}:{env_id}"
+            if values[field]:
+                db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, values[field]))
+            else:
+                db.execute("DELETE FROM settings WHERE key=?", (key,))
+
+
 def record_test(db, env_id, version, service, summary):
     """只更新最近一次连接测试摘要。"""
+    now = db.execute("SELECT datetime('now','localtime')").fetchone()[0]
+    if service == "adminapi":
+        if env_id != active_id(db) or not db.execute(
+                "SELECT 1 FROM environments WHERE id=? AND version=?", (env_id, version)).fetchone():
+            return None
+        _save_admin(db, env_id, dict(adminapi_summary=summary, adminapi_tested_at=now))
+        return now
     if service not in ("webapi", "dexapi"):
         raise ValueError("未知接口")
-    now = db.execute("SELECT datetime('now','localtime')").fetchone()[0]
     updated = db.execute(f"""
         UPDATE environments SET {service}_summary=?, {service}_tested_at=?
         WHERE id=? AND version=? AND enabled=1
@@ -186,7 +288,11 @@ def record_test(db, env_id, version, service, summary):
 
 def get_environment(db, env_id):
     row = db.execute("SELECT * FROM environments WHERE id=?", (env_id,)).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    keys = {field: f"{field}:{env_id}" for field in _ADMIN_TEXT}
+    settings = dict(db.execute("SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?)", tuple(keys.values())))
+    return dict(row, **{field: settings.get(key, "") for field, key in keys.items()})
 
 
 def save_environment(db, values):
@@ -194,12 +300,16 @@ def save_environment(db, values):
     fields = [key for key in (*_ENV_TEXT, "enabled", "version") if key in values]
     args = [values[key] for key in fields]
     if values.get("id"):
-        updates = ", ".join(f"{key}=?" for key in fields)
-        db.execute(f"UPDATE environments SET {updates} WHERE id=?", args + [values["id"]])
-        return values["id"]
-    placeholders = ", ".join("?" for _ in fields)
-    sql = f"INSERT INTO environments ({', '.join(fields)}) VALUES ({placeholders})"
-    return db.execute(sql, args).lastrowid
+        env_id = values["id"]
+        if fields:
+            updates = ", ".join(f"{key}=?" for key in fields)
+            db.execute(f"UPDATE environments SET {updates} WHERE id=?", args + [env_id])
+    else:
+        placeholders = ", ".join("?" for _ in fields)
+        sql = f"INSERT INTO environments ({', '.join(fields)}) VALUES ({placeholders})"
+        env_id = db.execute(sql, args).lastrowid
+    _save_admin(db, env_id, values)
+    return env_id
 
 
 def list_environments(db):
@@ -222,6 +332,7 @@ def delete_environment(db, env_id):
     )""", (env_id, env_id))
     if deleted.rowcount:
         set_event_mapping(db, env_id, None)
+        _save_admin(db, env_id, dict.fromkeys(_ADMIN_TEXT, ""))
 
 
 def begin_list_check(db, env_id, name, mac):

@@ -54,7 +54,7 @@ def test_existing_pages_use_selected_language_and_keep_environment():
         post("/setup/save", urlencode(environment("实验 <A>")).encode())
         for lang, label in (("en", "Host Query"), ("zh-CN", "终端信息查询")):
             for path in ("/setup", "/demo/mac-list/request", "/demo/mac-list/admin",
-                         "/demo/security-event", "/demo/host-query"):
+                         "/demo/security-event", "/demo/host-query", "/demo/network-segments"):
                 status, _, content = request(path, method="GET", Cookie="fsc_lang=" + lang)
                 page = content.decode()
                 assert status == 200 and f'<html lang="{lang}">' in page and label in page
@@ -63,6 +63,10 @@ def test_existing_pages_use_selected_language_and_keep_environment():
                 assert "sample-dex" not in page
                 if path == "/setup":
                     assert ("server and account are unchanged" if lang == "en" else "服务器和账号未变") in page
+                    assert ("Test Admin API" if lang == "en" else "测试 Admin API") in page
+                if path == "/demo/network-segments":
+                    assert ("Configure an Admin API account" if lang == "en" else "请先配置 Admin API") in page
+                    assert 'id="refresh-segments"' not in page
 
 
 def _demo_flow(lang):

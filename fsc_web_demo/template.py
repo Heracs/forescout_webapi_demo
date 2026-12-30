@@ -22,6 +22,7 @@ def _navbar(environment, active: str = "") -> str:
         (t("ui.nav.mac"), "/demo/mac-list/request", "mac-list"),
         (t("ui.nav.event"), "/demo/security-event", "security-event"),
         (t("ui.nav.query"), "/demo/host-query", "host-query"),
+        (t("ui.nav.segments"), "/demo/network-segments", "network-segments"),
     ]
 
     links_parts = []

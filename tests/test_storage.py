@@ -11,7 +11,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fsc_web_demo import actions, config, storage
+from fsc_web_demo import actions, config, security, server, storage
 
 raises = TestCase().assertRaises
 
@@ -37,6 +37,129 @@ def test_legacy_database_is_not_changed():
         assert "新目录" in str(raised.exception)
         assert original == path.read_bytes()
         assert list(path.parent.iterdir()) == [path]
+
+
+def create_v1(path, dex_user="user@example@account"):
+    with closing(sqlite3.connect(path)) as db, db:
+        for statement in storage._V1_SCHEMA:
+            db.execute(statement)
+        db.executemany("INSERT INTO settings VALUES (?,?)", [
+            ("forescout_server", "https://lab.invalid:443/"),
+            ("webapi_username", "reader"), ("webapi_password", security.obfuscate("test web")),
+            ("dexapi_username", dex_user), ("dexapi_password", security.obfuscate("test dex")),
+            ("demo_list_names", "demo")])
+        db.execute("""INSERT INTO requests (applicant, department, mac_raw, mac_normalized, list_name)
+                      VALUES ('test', 'IT', '020000000001', '020000000001', 'demo')""")
+        db.execute("INSERT INTO api_logs (request_id, action, details) VALUES (1, 'test', 'old')")
+        return [db.execute(f"SELECT * FROM {table}").fetchall() for table in ("requests", "api_logs")]
+
+
+def test_v1_credentials_reused_in_place():
+    with temporary_database(False) as path:
+        history = create_v1(path)
+        for _ in range(2):
+            storage.init_db()
+            with storage.connection() as db:
+                assert len(storage.list_environments(db)) == 1
+                env = storage.get_environment(db, storage.active_id(db))
+                assert env["server"] == "lab.invalid" and env["webapi_username"] == "reader"
+                assert env["dexapi_username"] == "user@example" and env["dexapi_account"] == "account"
+                assert actions.saved_password(env, "webapi") == "test web"
+                assert actions.saved_password(env, "dexapi") == "test dex"
+                assert not env["adminapi_password"]
+                assert set(dict(db.execute("SELECT * FROM settings"))) == {"demo_list_names", "active_environment_id"}
+                for table, rows in zip(("requests", "api_logs"), history):
+                    assert [tuple(r) for r in db.execute(f"SELECT * FROM legacy_{table}")] == rows
+                    assert not db.execute(f"SELECT * FROM {table}").fetchall()
+                assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            page = actions.page_data()
+            assert "test web" not in str(page) and "test dex" not in str(page)
+            assert page["active"]["webapi_password_set"] and page["active"]["dexapi_password_set"]
+
+
+def test_v1_incomplete_account_and_interrupted_upgrade_keep_original():
+    with temporary_database(False) as path:
+        create_v1(path, dex_user="unknown")
+        original = path.read_bytes()
+        with raises(RuntimeError):
+            storage.init_db()
+        assert original == path.read_bytes()
+    with temporary_database(False) as path:
+        create_v1(path)
+        original = path.read_bytes()
+        with patch.object(storage, "set_active", side_effect=RuntimeError("interrupted")), raises(RuntimeError):
+            storage.init_db()
+        assert original == path.read_bytes()
+        storage.init_db()
+        assert actions.page_data()["active"]["webapi_password_set"]
+
+
+def test_startup_errors_do_not_convert_old_database():
+    with temporary_database(False) as path:
+        create_v1(path)
+        before = path.read_bytes()
+        with patch.object(server, "ThreadingHTTPServer", side_effect=OSError("port in use")), raises(SystemExit):
+            server.start_server("127.0.0.1", 0)
+        assert path.read_bytes() == before
+        with patch.object(server, "ThreadingHTTPServer"), patch.multiple(
+                config, SSL_CERT_FILE=str(path.parent / "cert.pem"), SSL_KEY_FILE=str(path.parent / "key.pem")):
+            with raises(SystemExit):
+                server.start_server("127.0.0.1", 0, ssl_enabled=True)
+            assert path.read_bytes() == before
+            Path(config.SSL_CERT_FILE).write_text("invalid")
+            Path(config.SSL_KEY_FILE).write_text("invalid")
+            with raises(SystemExit):
+                server.start_server("127.0.0.1", 0, ssl_enabled=True)
+            assert path.read_bytes() == before
+        with storage.instance_lock():
+            storage.init_db()
+            assert actions.page_data()["active"]["webapi_password_set"]
+
+
+def test_v1_schema_and_settings_committed_only_in_wal():
+    with temporary_database(False) as path, closing(sqlite3.connect(path)) as keeper:
+        keeper.execute("PRAGMA journal_mode=WAL")
+        for statement in storage._V1_SCHEMA:
+            keeper.execute(statement)
+        with keeper:
+            keeper.executemany("INSERT INTO settings VALUES (?,?)", [
+                ("forescout_server", "lab.invalid"), ("webapi_username", "reader"),
+                ("webapi_password", security.obfuscate("test web"))])
+        assert Path(str(path) + "-wal").stat().st_size > 0
+        storage.init_db()
+        storage.init_db()
+        with storage.connection() as db:
+            assert storage.active_id(db) == 1
+            assert actions.saved_password(storage.get_environment(db, 1), "webapi") == "test web"
+            assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_unknown_schema_in_wal_leaves_existing_database_intact():
+    with temporary_database() as path, closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE unknown (extra TEXT)")
+        db.commit()
+        assert Path(str(path) + "-wal").stat().st_size > 0
+        before = list(db.iterdump())
+        with raises(RuntimeError):
+            storage.init_db()
+        assert list(db.iterdump()) == before
+
+
+def test_reopen_only_recovers_missing_unambiguous_selection():
+    for count, saved in ((1, None), (1, 0), (1, 999), (2, None), (0, None)):
+        with temporary_database():
+            with storage.connection(write=True) as db:
+                storage.save_environment(db, {"name": "Disabled", "enabled": 0})
+                for i in range(count):
+                    storage.save_environment(db, {"name": str(i)})
+                if saved is not None:
+                    storage.set_active(db, saved)
+            storage.init_db()
+            with storage.connection() as db:
+                expected = 2 if count == 1 and saved is None else 0
+                assert storage.active_id(db) == expected
+                if saved is not None:
+                    assert db.execute("SELECT value FROM settings WHERE key='active_environment_id'").fetchone()[0] == str(saved)
 
 
 def test_orphaned_wal_is_not_reused():
