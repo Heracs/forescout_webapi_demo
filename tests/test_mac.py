@@ -52,7 +52,9 @@ def test_reject_non_unicast_and_malformed_separators():
 
 
 if __name__ == "__main__":
-    test_normalize()
-    test_validate()
-    test_reject_non_unicast_and_malformed_separators()
-    print("All mac tests PASSED")
+    from fsc_web_demo.i18n import use_language
+    with use_language("zh-CN"):
+        test_normalize()
+        test_validate()
+        test_reject_non_unicast_and_malformed_separators()
+        print("All mac tests PASSED")

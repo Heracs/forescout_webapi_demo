@@ -1,40 +1,35 @@
-# Forescout Web API Demo v1.3.0
+# Forescout Web API Demo
 
-从一条告警中的 IP 或 MAC 查到设备身份和风险信息，再演示第三方系统如何向 Forescout 上报风险或登记准入名单。左侧操作业务，右侧查看 API 路径、请求和脱敏回执。策略命中与实际网络效果请在现场核实。
+**v1.4.0** · English | [简体中文](README.zh-CN.md) · [Releases](https://github.com/Heracs/forescout_webapi_demo/releases)
 
-| 演示场景 | API 的作用 | 提前准备 |
-|---|---|---|
-| [终端信息查询](http://127.0.0.1:8000/demo/host-query) | 通过 Web API 获取单台终端的属性，查看设备、用户、接入位置及软件等信息 | 只需 Web API 查询权限及已识别的测试终端 |
-| [安全事件联动](http://127.0.0.1:8000/demo/security-event) | 模拟 NDR 发现威胁，DEX Hosts 写入风险标识，Web API 读取终端属性 | Forescout 已识别的测试终端、DEX 账号和专用字符串属性。按 MAC 定位、读取候选属性和回读值还需 Web API |
-| [MAC 准入登记](http://127.0.0.1:8000/demo/mac-list/request) | 直接通过 DEX Lists 添加或删除 MAC，设备无需提前上线 | DEX 账号和专用 Property List。只演示员工登记时准备 `Demo-Employee` 即可 |
+Which endpoints run Windows? Which hosts match a particular policy? What can an analyst learn from a single IP address? Try a query on the left and follow the actual Web API requests and redacted responses on the right. Use a dedicated lab to demonstrate how a third-party system can also update risk properties or an access list.
 
-## 启动
+## Start locally
 
-将源码包解压到新的可写目录，在包含 `fsc_web_demo` 的目录运行以下命令。
+Unpack into a new writable folder. From the directory containing `fsc_web_demo`, run the following command with Python 3.9 or newer and SQLite support. Python 3.14 is recommended. No package installation or front-end build is required.
 
 ```bash
 python3 -m fsc_web_demo
 ```
 
-建议使用 Python 3.14。应用只用 Python 标准库和 SQLite，无需安装第三方包。Windows 可用 `py -3 -m fsc_web_demo`。指定其他端口可加 `--port 8080`，浏览器地址也要相应修改。按 `Ctrl+C` 停止。
+On Windows use `py -3 -m fsc_web_demo`. Open [Setup](http://127.0.0.1:8000/setup). Add `--port 8080` if needed and use that port in your browser. Stop with Ctrl+C. For an upgrade, keep your old folder and configure a fresh connection.
 
-## 从一条告警查询终端
+The language selector is next to the environment name. English is the default. A top browser preference of `zh-CN` or `zh-Hans-CN` selects Simplified Chinese. A manual selection is remembered. Switching languages refreshes the page and clears unsaved inputs and results.
 
-在 [系统初始化](http://127.0.0.1:8000/setup) 保存 Web API 账号。打开 [终端信息查询](http://127.0.0.1:8000/demo/host-query)，输入已知 IPv4 或 MAC，按回车。左侧查看终端概要，右侧对照登录、单台查询和 JSON。若现场采集了接入信息，可直接指出设备连在哪台交换机、哪个端口、哪个 VLAN。展开进程和服务列表，可进一步核对告警涉及的软件。展开「全部终端属性」搜索软件名或 `fsapi_`，无需再次联网。
+## First demo · read-only
 
-该查询只读，无需 DEX 和额外的字段配置。页面可能显示身份、软件及网络信息，请在授权演示环境中使用，分享前检查截图。
+1. In **Setup**, enter an environment name, Forescout server and Web API credentials. Select **Save and activate**, then **Test Web API**. Host and policy access depend on account permissions. DEX is optional.
+2. Open [Host Query](http://127.0.0.1:8000/demo/host-query) → **Classification**. Enter `Computer` under **Function** and select **Search**. Add `Windows` and `VMware` to narrow the results. Try values present in your environment. Case matters.
+3. Select **Details** on one row. Compare the IP or MAC with the returned host, then inspect identity, switch port or risk data where available. Use **Back to results** to return without another search.
+4. Open **Policy**, choose a policy and search with **All rules**. Select a child rule and search again. Compare the two requests and the current matches. Check actual enforcement separately in Forescout.
 
-## 演示 MAC 准入登记
+## Two optional write demos
 
-在 [系统初始化](http://127.0.0.1:8000/setup) 保存 DEX 配置。进入 [终端登记](http://127.0.0.1:8000/demo/mac-list/request)，填写测试 MAC、选择列表并提交。右侧立即显示添加请求和回执。进入 [登记管理](http://127.0.0.1:8000/admin/mac-list/requests)，确认成员归属后可从原列表删除该 MAC。
+| Scenario | Preparation and effect |
+|---|---|
+| [Security Events](http://127.0.0.1:8000/demo/security-event) | Use dedicated DEX string properties on an identified test host. Preview XML, report risk, read back with Web API and clear mapped values individually with one confirmation. |
+| [MAC Registration](http://127.0.0.1:8000/demo/mac-list/request) | Prepare a dedicated DEX Property List such as `Demo-Employee`. Register an offline device directly, then remove the demo member under **Manage registrations**. |
 
-## 演示安全事件
+**Use a trusted lab.** Test DEX attempts temporary writes to four demo lists after authentication. Writes may trigger policies. Clearing risk removes every mapped value and does not restore previous values. The local interface has no login. Passwords are reversibly obfuscated and a self-signed server certificate is trusted on first use. Keep the data directory private and review screenshots before sharing.
 
-1. 打开 [系统初始化](http://127.0.0.1:8000/setup)，保存并启用测试环境，分别测试 DEX 和 Web API。DEX 认证通过后会自动检查四个演示列表。缺少列表只影响相应的 MAC 登记场景。
-2. 进入「安全事件联动」，首次打开时会通过 Web API 自动匹配并保存三个标准演示属性。若未完全匹配，可确认候选或手填 Tag，仅风险等级必填。该场景无需 Property List。
-3. 输入受控终端的 IPv4，先核对原值。点击「上报风险」预览 XML，确认后发送。点击「查询终端属性」查看返回值，在 Forescout Console 核对策略。
-4. 演示结束后点击「清除风险」，核对范围并确认。应用逐项清除**全部已映射属性**。再次查询并在 Console 核实恢复情况。
-
-**「测试 DEX」会尝试向四个演示列表写入临时 MAC，确认新增后自动删除。测试、登记、删除、上报及清除都可能触发策略。** 自签名证书首次连接时自动信任，请在可信测试网络使用专用数据。管理页面无需登录，密码仅作可逆混淆，请在可信本机运行。建议解压到新目录重新配置。
-
-详见 [操作手册 v1.3.0](docs/operation-manual-v1.3.0-release.md)，包括终端查询、初始化、属性示例、MAC 登记和异常处理。源码采用 [MIT 许可证](LICENSE)。
+[API integration guide](docs/api-guide.md) · [Operations manual](docs/operation-manual.md) · [Architecture](docs/architecture.md) · [MIT license](LICENSE)

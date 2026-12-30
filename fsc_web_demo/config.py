@@ -24,9 +24,6 @@ WEB_RESPONSE_LIMIT = 8 * 1024 * 1024
 PREVIEW_LIMIT = 8192
 ERROR_LIMIT = 2048
 
-# 脱敏常量
-MASK_PASSWORD = "********"
-
 # 本地固定混淆值，不提供加密保护
 OBFUSCATION_KEY = "fsc-demo-local-key-2026"
 

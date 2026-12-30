@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import __version__, actions, events, host_query, storage
+from .i18n import request_language, use_language, t
 from .views import (page_setup, page_scenario1_request, page_scenario1_admin,
                     page_security_event, page_host_query, _request_row)
 
@@ -29,7 +30,7 @@ class FormError(ValueError):
 
 def request_id(value):
     if not re.fullmatch(r"[0-9]{1,19}", value) or not 0 < int(value) < 2**63:
-        raise FormError(400, "登记编号无效")
+        raise FormError(400, t("http.bad_id"))
     return int(value)
 
 
@@ -67,25 +68,26 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
         self._dispatch(self._post)
 
     def _dispatch(self, handle):
-        try:
-            handle()
-        except actions.ActionError as exc:
-            self._json({"success": False, "message": str(exc), "data": exc.data}, exc.status)
-        except FormError as exc:
-            self._error(exc.status, str(exc))
-        except sqlite3.Error:
-            self._error(500, "本地数据库操作失败，请检查当前状态。")
+        with use_language(request_language(self.headers)):
+            try:
+                handle()
+            except actions.ActionError as exc:
+                self._json({"success": False, "message": str(exc), "data": exc.data}, exc.status)
+            except FormError as exc:
+                self._error(exc.status, str(exc))
+            except sqlite3.Error:
+                self._error(500, t("http.db_error"))
 
     def _get(self):
         if not self._local_request():
-            return self._error(403, "仅允许本机访问")
+            return self._error(403, t("http.local_only"))
         path, _, query = self.path.partition("?")
         if path in STATIC_FILES:
             file, mime = STATIC_FILES[path]
             try:
                 content = file.read_bytes()
             except OSError:
-                return self._error(404, "静态资源不可用")
+                return self._error(404, t("http.asset_unavailable"))
             self._send(content, mime)
         elif path in ("/", "/demos"):
             self._redirect("/demo/mac-list/request")
@@ -106,16 +108,17 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
         elif path in ("/demo/host-query", "/scenario/host-query"):
             self._html(page_host_query(actions.page_data()))
         else:
-            self._error(404, "请求路径不存在")
+            self._error(404, t("http.not_found"))
 
     def _post(self):
         # 先收完长度受限的正文，避免 HTTPS 提前关闭时丢失 403 / 415 响应。
         body = self._read_body()
         if not self._local_request():
-            return self._error(403, "请求来源与本机页面不一致")
+            return self._error(403, t("http.origin"))
         path = self.path.partition("?")[0]
-        if path == "/api/scenario/host-query":
-            return self._json(host_query.run(self._request_context(), self._parse_form(body)))
+        query = re.fullmatch(r"/api/scenario/host-query(?:/(classification|policies|policy))?", path)
+        if query:
+            return self._json(host_query.run(self._request_context(), self._parse_form(body), query[1]))
         operation = re.fullmatch(r"/setup/(save|switch|disable|enable|delete)", path)
         action = re.fullmatch(r"/api/scenario/mac-list/([^/]*)/(revoke|confirm)", path)
         event = re.fullmatch(r"/api/scenario/security-event/([a-z-]+)", path)
@@ -124,14 +127,14 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
         tests = {"/api/setup/test-webapi": "webapi", "/api/setup/test-dexfsapi": "dexapi"}
         if not (operation or action or path in tests
                 or path in ("/api/setup/confirm-cleanup", "/api/scenario/mac-list/register")):
-            return self._error(404, "请求路径不存在")
+            return self._error(404, t("http.not_found"))
 
         form = self._parse_form(body)
         if action:
             rid = request_id(action[1])
             return self._json(actions.process_request(self._request_context(), rid, action[2], form))
         elif not form:
-            return self._error(400, "表单不能为空")
+            return self._error(400, t("http.empty_form"))
         elif operation:
             message = actions.change_environment(operation[1], form)
             return self._json({"success": True, "message": message})
@@ -148,7 +151,7 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
         ids = self.headers.get_all("X-Environment-Id", [])
         versions = self.headers.get_all("X-Environment-Version", [])
         if len(ids) != 1 or len(versions) != 1:
-            raise FormError(409, "环境或配置版本缺失或重复，请刷新页面。")
+            raise FormError(409, t("http.missing_version"))
         return {"active_id": ids[0], "active_version": versions[0]}
 
     def _send(self, content: bytes, mime: str, status: int = 200):
@@ -180,13 +183,13 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
         lengths = self.headers.get_all("Content-Length", ["0"])
         if ("Transfer-Encoding" in self.headers or len(lengths) != 1
                 or not re.fullmatch(r"[0-9]{1,19}", lengths[0])):
-            raise FormError(400, "请求正文长度无效")
+            raise FormError(400, t("http.bad_length"))
         length = int(lengths[0])
         if length > 65536:
-            raise FormError(413, "表单过大")
+            raise FormError(413, t("http.too_large"))
         body = self.rfile.read(length)
         if len(body) != length:
-            raise FormError(400, "表单内容不完整")
+            raise FormError(400, t("http.incomplete"))
         return body
 
     def _parse_form(self, body: bytes) -> dict:
@@ -194,19 +197,19 @@ class FSCRequestHandler(BaseHTTPRequestHandler):
             if (len(self.headers.get_all("Content-Type", [])) != 1
                     or self.headers.get_content_type() != "application/x-www-form-urlencoded"
                     or self.headers.get_content_charset("utf-8") != "utf-8"):
-                raise FormError(415, "仅支持 UTF-8 URL 编码表单")
+                raise FormError(415, t("http.content_type"))
         if not body:
             return {}
         if re.search(rb"%(?![0-9a-fA-F]{2})", body):
-            raise FormError(400, "表单编码无效")
+            raise FormError(400, t("http.bad_encoding"))
         try:
             fields = urllib.parse.parse_qsl(body.decode("utf-8"), keep_blank_values=True,
                                             strict_parsing=True, errors="strict")
         except ValueError as exc:
-            raise FormError(400, "表单内容或 UTF-8 编码无效") from exc
+            raise FormError(400, t("http.bad_form")) from exc
         form = dict(fields)
         if "" in form or len(form) != len(fields):
-            raise FormError(400, "表单字段名为空或重复")
+            raise FormError(400, t("http.bad_field"))
         return form
 
     def _json(self, data: dict, status: int = 200):

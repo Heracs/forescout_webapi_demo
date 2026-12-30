@@ -9,9 +9,11 @@ from collections import Counter
 
 from . import config, security
 from .mac import normalize_mac, validate_mac
+from .i18n import t
 
 DEX_PATH = "/fsapi/niCore/Lists"
 HOSTS_PATH = "/fsapi/niCore/Hosts"
+CLASSIFICATION_FIELDS = ("prim_classification", "os_classification", "vendor_classification")
 MASKED_LOGIN = "username=********&password=********"
 JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 
@@ -33,17 +35,17 @@ def valid_host_ip(ip):
 
 def _web_requests():
     return [
-        dict(api="Web API", step="登录", method="POST", path="/api/login",
+        dict(api="Web API", step=t("api.step.login"), method="POST", path="/api/login",
              request_headers={"Content-Type": "application/x-www-form-urlencoded"},
              request=MASKED_LOGIN),
-        dict(api="Web API", step="字段查询", method="GET", path="/api/hostfields",
+        dict(api="Web API", step=t("api.step.fields"), method="GET", path="/api/hostfields",
              request_headers={"Accept": "application/hal+json"}, request=""),
     ]
 
 
 def _dex_request(action, name=None, value=None):
-    step = "添加列表值" if action == "add_list_values" else "删除列表值"
-    return dict(api="DEX", step=step if name else "零目标认证", method="POST", path=DEX_PATH,
+    step = t("api.step.add") if action == "add_list_values" else t("api.step.remove")
+    return dict(api="DEX", step=step if name else t("api.step.auth"), method="POST", path=DEX_PATH,
                 request_headers={"Content-Type": "application/xml"},
                 request=_build_fsapi_list_payload(action, name, value))
 
@@ -58,10 +60,10 @@ def preview(kind):
 
 def _preview_result(calls):
     for call in calls:
-        call.update(sent=False, outcome="preview", message="请求预览，未发送。", response="",
+        call.update(sent=False, outcome="preview", message=t("api.preview.request"), response="",
                     http_status=None, elapsed_ms=None, size_bytes=None)
         _copy_bodies(call)
-    return dict(success=True, message="仅预览，未发送请求。", data={"preview": True}, api_calls=calls)
+    return dict(success=True, message=t("api.preview.only"), data={"preview": True}, api_calls=calls)
 
 
 def _call(server, call, timeout, fingerprint, authorization=None, body=None):
@@ -76,19 +78,20 @@ def _call(server, call, timeout, fingerprint, authorization=None, body=None):
     error = raw["error"]
     too_large = raw["too_large"] or (call["api"] == "DEX" and len(raw["body"]) > config.DEX_RESPONSE_LIMIT)
     if too_large:
-        error = "响应超过读取上限，无法验证结果。"
+        error = t("api.http.over_limit")
     elif not raw["sent"]:
-        error = error or "未发送请求。"
+        error = error or t("api.http.not_sent")
     elif status == 401:
-        error = "认证失败，请检查账号或令牌。"
+        error = t("api.http.auth_error")
     elif status == 403:
-        error = "无权限，请检查接口授权。"
+        error = t("api.http.denied")
     elif not error and status != 200:
-        error = f"请求失败（HTTP {status}）。" if status else "未收到有效的 HTTP 响应。"
+        error = t("api.http.status", status=status) if status else t("api.http.invalid")
     step = call["step"]
-    message = step + error if error else ""
-    if raw["error"] or too_large:
-        message = f"{step}未通过。{error}"
+    message = ""
+    if error:
+        key = "api.http.transport" if raw["error"] or too_large else "api.http.step_error"
+        message = t(key, step=step, error=error)
     call.update(elapsed_ms=raw["elapsed_ms"],
                 size_bytes=raw.get("size_bytes", len(raw["body"])), http_status=status, sent=raw["sent"],
                 response="", outcome="failed" if raw["sent"] else "not_executed",
@@ -141,7 +144,18 @@ def share_call(call):
     elif path == "/api/login":
         entry["request"] = MASKED_LOGIN
         if call.get("response"):
-            entry["response"] = "JWT 已隐藏。"
+            entry["response"] = t("api.redacted.jwt")
+    elif path == "/api/policies" or path.startswith("/api/hosts?"):
+        if path.startswith("/api/hosts?"):
+            # 复制时仅保留筛选字段，丢弃具体值和未识别的参数。
+            keys = urllib.parse.parse_qs(path.partition("?")[2])
+            masked = "&".join(key + "=***" for key in (*CLASSIFICATION_FIELDS, "matchRuleId") if key in keys)
+            entry["path"] = "/api/hosts?" + masked
+        entry["request"] = "GET " + entry["path"]
+        key = "policy_count" if path == "/api/policies" else "host_count"
+        if type(call.get(key)) is int:
+            entry[key] = call[key]
+            entry["response"] = json.dumps({"path": entry["path"], key: call[key]})
     elif path.startswith(("/api/hosts/mac/", "/api/hosts/ip/")):
         kind = path.split("/")[3]
         entry["path"] = f"/api/hosts/{kind}/***"
@@ -155,9 +169,9 @@ def share_call(call):
             if type(count) is int:
                 entry.update(field_count=count, response=json.dumps(dict(path=entry["path"], field_count=count)))
     # 清除和回读的详情可能回显终端或属性。分享时仅保留结果，不复制动态消息。
-    if path == HOSTS_PATH or path.startswith(("/api/hosts/ip/", "/api/hosts/mac/")):
-        entry["message"] = {"success": "调用成功。", "failed": "调用失败。", "preview": "预览，未发送。",
-                            "not_executed": "未执行。"}.get(entry.get("outcome"), "结果待核对。")
+    if path in (HOSTS_PATH, "/api/policies") or path.startswith(("/api/hosts/ip/", "/api/hosts/mac/", "/api/hosts?")):
+        entry["message"] = {"success": t("api.share.success"), "failed": t("api.share.failed"), "preview": t("api.share.preview"),
+                            "not_executed": t("api.share.not_executed")}.get(entry.get("outcome"), t("api.share.unknown"))
     if call.get("fsapi_code"):
         code = call["fsapi_code"]
         if code not in ("FSAPI_OK", "FSAPI_ERROR", "FSAPI_BAD_REQUEST_DATA", "FSAPI_BAD_PERMISSIONS"):
@@ -209,9 +223,9 @@ def _web_login(server, username, password, fingerprint):
     # 只检查登录协议返回的 JWT 外形，是否具有查询权限由后续请求确认。
     token = raw.decode("ascii", errors="replace").strip()
     if not JWT.fullmatch(token):
-        login["message"] = "登录未返回有效格式的 JWT，请检查 Web API 登录接口。"
+        login["message"] = t("api.login.invalid")
         return login, None
-    login.update(outcome="success", message="登录成功。", response="JWT 已隐藏。")
+    login.update(outcome="success", message=t("api.login.success"), response=t("api.redacted.jwt"))
     return login, token
 
 
@@ -219,7 +233,7 @@ def _web_secrets(server, username, password, token):
     return server, username, password.strip(), security.obfuscate(password), token, token[:8]
 
 
-def _dex_candidates(items, secrets):
+def _dex_candidates(items, safe_field):
     """仅提取已验证的 fsapi_<Tag> 命名。重名内部字段不参与映射。"""
     counts = Counter(item["name"] for item in items)
     properties = []
@@ -229,7 +243,7 @@ def _dex_candidates(items, secrets):
         if (tag == name or counts[name] != 1 or item.get("type") != "string"
                 or not valid_property_tag(tag) or not isinstance(label, str)
                 or not label.strip() or len(label) > 256
-                or any(_safe_text(v, secrets) != v for v in (name, label))):
+                or any(safe_field(v) != v for v in (name, label))):
             continue
         properties.append(dict(name=name, label=label, tag=tag))
     return properties
@@ -259,20 +273,27 @@ def _web_catalog(server, username, password, fingerprint, *, dex_only=False):
     if not (isinstance(items, list) and (items or dex_only) and all(
             isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip()
             for item in items)):
-        fields["message"] = "字段查询未返回有效的 hostFields 数组，请检查接口响应。"
+        fields["message"] = t("api.fields.invalid")
         return _result(calls)
-    secrets = _web_secrets(server, username, password, token)
+    # 短账号可能是合法字段名的一部分，例如 api 和 fsapi_。仅对账号按完整值匹配。
+    secrets = _web_secrets(server, "", password, token)
+
+    def safe_field(value):
+        if username in (value, urllib.parse.unquote_plus(value)):
+            return t("api.redacted.sensitive")
+        return _safe_text(value, secrets)
+
     if dex_only:
-        properties = _dex_candidates(items, secrets)
+        properties = _dex_candidates(items, safe_field)
         names = [p["name"] for p in properties]
-        fields.update(outcome="success", message=f"找到 {len(names)} 个 DEX 字符串候选属性。",
+        fields.update(outcome="success", message=t("api.fields.candidates", count=len(names)),
                       fields=names, response=_field_preview(names))
         return _result(calls, {"properties": properties})
     count = len(items)
-    names = [_safe_text(item["name"], secrets) if len(item["name"]) <= 256 else "字段名过长，已隐藏。"
+    names = [safe_field(item["name"]) if len(item["name"]) <= 256 else t("api.redacted.field")
              for item in items]
     # 只展示字段名，不透传描述、链接等其他未知字段。
-    fields.update(outcome="success", message=f"字段查询成功，共 {count} 项。", fields=names,
+    fields.update(outcome="success", message=t("api.fields.success", count=count), fields=names,
                   response=_field_preview(names))
     return _result(calls, {"field_count": count})
 
@@ -295,16 +316,16 @@ def _host_get(server, token, kind, address, tags, fingerprint):
     # 独立查询不限制字段。安全事件定位仍只取地址及明确映射的属性。
     if tags is not None:
         path += "?fields=ip,mac" + "".join(",fsapi_" + tag for tag in tags)
-    step = "读取终端属性" if tags else "终端查询"
+    step = t("api.step.read") if tags else t("api.step.lookup")
     request = dict(api="Web API", step=step, method="GET", path=path, request="",
                    request_headers={"Accept": "application/hal+json"})
     call, raw = _call(server, request, config.QUERY_TIMEOUT, fingerprint, token)
     obj = _json_object(raw) or {}
     if call["http_status"] == 404 and not call["too_large"]:
         if _missing_endpoint(obj.get("message"), kind, address):
-            call["message"] = "Forescout 中未找到该终端。"
+            call["message"] = t("api.host.not_found")
         else:
-            call["message"] = "终端查询返回 HTTP 404，请核对查询地址和 Web API 接口。"
+            call["message"] = t("api.host.not_found_http")
     return call, obj
 
 
@@ -313,12 +334,12 @@ def webapi_host(server, username, password, kind, address, tags=(), fingerprint=
     if kind == "mac" and validate_mac(address)[0]:
         address = normalize_mac(address)
     elif kind != "ip" or not valid_host_ip(address):
-        return dict(success=False, message="终端地址无效。", data={}, api_calls=[])
+        return dict(success=False, message=t("api.host.invalid_address"), data={}, api_calls=[])
     if expected_ip != "" and not valid_host_ip(expected_ip):
-        return dict(success=False, message="请重新定位终端。", data={}, api_calls=[])
+        return dict(success=False, message=t("api.host.relocate"), data={}, api_calls=[])
     if (not isinstance(tags, (list, tuple)) or len(tags) > 3
-            or not all(valid_property_tag(t) for t in tags) or len(set(tags)) != len(tags)):
-        return dict(success=False, message="请检查属性映射。", data={}, api_calls=[])
+            or not all(valid_property_tag(tag) for tag in tags) or len(set(tags)) != len(tags)):
+        return dict(success=False, message=t("api.host.invalid_mapping"), data={}, api_calls=[])
     login, token = _web_login(server, username, password, fingerprint)
     if not token:
         return _result([login])
@@ -328,19 +349,19 @@ def webapi_host(server, username, password, kind, address, tags=(), fingerprint=
         return _result(calls)
     host = obj.get("host")
     if not isinstance(host, dict) or not valid_host_ip(host.get("ip")):
-        call["message"] = "未能定位有效的终端 IPv4 地址。"
+        call["message"] = t("api.host.no_ip")
         return _result(calls)
     ip = host["ip"]
     mac = normalize_mac(host["mac"]) if validate_mac(host.get("mac"))[0] else ""
     if ((kind == "mac" and mac != address) or (kind == "ip" and ip != address)
             or (expected_ip and ip != expected_ip)):
-        call["message"] = "终端地址与预期不一致，请重新定位。"
+        call["message"] = t("api.host.changed")
         return _result(calls)
 
     # 仅返回指定的字符串值及其更新时间。缺失字段不等同于已清除。
     fields = host.get("fields")
     if tags and not isinstance(fields, dict):
-        call["message"] = "未返回有效的终端属性对象。"
+        call["message"] = t("api.host.no_fields")
         return _result(calls)
     selected, values = {}, {}
     secrets = _web_secrets(server, username, password, token)
@@ -350,7 +371,7 @@ def webapi_host(server, username, password, kind, address, tags=(), fingerprint=
             continue
         item = fields[name]
         if not isinstance(item, dict) or not isinstance(item.get("value"), str):
-            call["message"] = "目标属性未返回单值字符串，请核对属性配置。"
+            call["message"] = t("api.host.not_string")
             return _result(calls)
         value = _safe_text(item["value"], secrets)
         values[tag] = _preview(value, 1024)
@@ -361,9 +382,9 @@ def webapi_host(server, username, password, kind, address, tags=(), fingerprint=
     if mac:
         identity["mac"] = mac
     shown = dict(identity, fields=selected) if tags else identity
-    message = "终端定位成功。"
+    message = t("api.host.located")
     if tags:
-        message = f"读取到 {len(values)} 项终端属性。" if values else "本次未读取到指定属性值。"
+        message = t("api.host.read", count=len(values)) if values else t("api.host.empty")
     call.update(outcome="success", message=message,
                 response=json.dumps({"host": shown}, ensure_ascii=False))
     return _result(calls, dict(identity, values=values))
@@ -396,7 +417,7 @@ def _build_fsapi_host_payload(action, ip, properties):
     return ET.tostring(root, encoding="unicode")
 
 
-def _parse_fsapi(raw, action, list_name, probe_value=None, *, host_ip=None):
+def _parse_fsapi(raw, action, list_name, expected_mac=None, *, host_ip=None):
     """不依赖 Content-Type。先解析完整 XML，拒绝截断、歧义状态与 DTD。"""
     try:
         text = raw.decode("utf-8")
@@ -424,11 +445,17 @@ def _parse_fsapi(raw, action, list_name, probe_value=None, *, host_ip=None):
     if message is not None and len(message):
         return "", ""
     # 其他列表的成功回执不能用于写入确认，检查时也不能据其错误认定当前列表缺失。
-    if (code == "FSAPI_OK" or probe_value) and any(
+    if (code == "FSAPI_OK" or expected_mac) and any(
             not list_name or item.get("NAME") != list_name for item in root.iter("LIST")):
         return "", ""
-    if probe_value and any(item.text != probe_value for item in root.iter("VALUE")):
-        return "", ""
+    # 回执可以省略成员，明确返回时须与本次写入的 MAC 一致。
+    if expected_mac:
+        try:
+            target = normalize_mac(expected_mac)
+            if any(normalize_mac(item.text) != target for item in root.iter("VALUE")):
+                return "", ""
+        except ValueError:
+            return "", ""
     return code, status.findtext("MESSAGE", "").strip()
 
 
@@ -439,13 +466,26 @@ def _preview(text, limit):
     return encoded[:limit - 3].decode("utf-8", errors="ignore") + "…"
 
 
-def _safe_text(text, secrets):
+def _safe_text(text, secrets, *, policy_name=False):
     if re.search(r"[\ud800-\udfff]", text):
-        return "无效字符，已隐藏。"
+        return t("api.redacted.invalid")
     decoded = urllib.parse.unquote_plus(text)
+    # URL 可能嵌在描述中。检查原文和解码后的登录信息。
+    if any(re.search(r"//[^/\s?#]+@", value) for value in (text, decoded)):
+        return t("api.redacted.sensitive")
+    # Basic Windows 等策略名并非认证头。独立的 Basic 凭据解码后含有冒号。
+    marker = r"password|token|authorization|basic\s|bearer\s|jwt|secret"
+    if policy_name:
+        marker = r"(?:password|token|authorization|jwt|secret)\s*[:=]|bearer\s"
+        for word in re.findall(r"\bbasic(?:\s+|\+)([a-z0-9+/]+)", urllib.parse.unquote(text), re.I):
+            try:
+                if b":" in base64.b64decode(word + "=="):
+                    return t("api.redacted.sensitive")
+            except ValueError:
+                continue
     if (any(s and (s in text or s in decoded) for s in secrets)
-            or re.search(r"(?i)password|token|authorization|basic\s|bearer\s|jwt|secret|\beyJ[\w-]+\.", decoded)):
-        return "响应包含敏感信息，已隐藏。"
+            or re.search(marker + r"|\beyJ[\w-]+\.", decoded, re.I)):
+        return t("api.redacted.sensitive")
     return text
 
 
@@ -472,41 +512,41 @@ def _dex(server, account, username, password, fingerprint, action, list_name=Non
     call.update(fsapi_code="", fsapi_message="")
     if writing and call["sent"] and call["http_status"] not in (400, 401, 403, 404, 405):
         call["outcome"] = "unknown"
-    code, message = _parse_fsapi(raw, action, list_name, value if probe else None) if raw else ("", "")
+    code, message = _parse_fsapi(raw, action, list_name, value) if raw else ("", "")
     if code:
         call.update(_safe_status(code, message, (server, account, username, password.strip(),
                                                  auth[:8], security.obfuscate(password))))
     status = "failed"
     if not code:
-        call["message"] = call["message"] or "DEX 响应格式或状态无效，无法确认。"
+        call["message"] = call["message"] or t("api.dex.invalid")
     elif (writing and adding and call["sent"] and (code != "FSAPI_OK" or not call["message"])
           and re.search(r"already (?:exists?|present|in (?:the )?list)\b|已存在", message, re.I)):
-        call.update(outcome="failed", message="该成员已存在，未确认新增，不可据此删除。")
+        call.update(outcome="failed", message=t("api.dex.exists"))
         status = "exists"
     elif code != "FSAPI_OK" and call["sent"]:
         call["outcome"] = "failed"
-        call["message"] = call["message"] or "DEX 返回业务错误，请核对状态码及接口权限。"
+        call["message"] = call["message"] or t("api.dex.business_error")
     elif probe and not adding and not call["message"]:
         # 测试 MAC 清理只看 HTTP 200 和 FSAPI_OK，不依赖删除提示或列表计数。
-        call.update(outcome="success", message="测试 MAC 删除成功。")
+        call.update(outcome="success", message=t("api.dex.test_removed"))
     elif not call["message"]:
         _check_success(call, message, writing, adding)
     if probe:
         # 只有明确新增了本次测试值，才允许自动删除。
         expected = r"(?:successfully )?added(?: values?)? to (?:the )?\[1\] lists?\.?"
         if adding and call["outcome"] == "success" and not re.fullmatch(expected, message, re.I):
-            call.update(outcome="unknown", message="未明确确认临时值的新增结果。")
+            call.update(outcome="unknown", message=t("api.dex.unconfirmed"))
         if call["outcome"] == "unknown":
             status = "review"
         elif call["http_status"] == 403 or code == "FSAPI_BAD_PERMISSIONS":
             status = "denied"
-            call["message"] = "没有操作此列表的权限。"
+            call["message"] = t("api.dex.denied")
         elif (adding and code == "FSAPI_BAD_REQUEST_DATA" and call["http_status"] in (200, 400)
               and _missing_list(message, list_name)):
             status = "missing"
-            call["message"] = "列表不存在，请在 Forescout 创建该列表。"
+            call["message"] = t("api.dex.missing")
     if call["outcome"] == "unknown":
-        call["message"] += " 请先核对原列表，勿重复发送。"
+        call["message"] = t("api.dex.review", message=call["message"])
     error = probe and adding and call["outcome"] != "success"
     return _result([call], {"list_status": status} if error else {})
 
@@ -525,9 +565,9 @@ def _check_success(call, message, writing, adding):
     negative = r"\b(failed|denied|error|not|unable|unsuccessful)\b|未添加|未删除|失败|拒绝"
     if (any(n != ("1" if writing else "0") for n in counts)
             or re.search(opposite + "|" + negative, message, re.I)):
-        call["message"] = "DEX 回执与请求不一致，无法确认。"
+        call["message"] = t("api.dex.conflict")
         return
-    detail = call["step"] + "成功。" if writing else "DEX 认证通过。"
+    detail = t("api.dex.success", step=call["step"]) if writing else t("api.dex.authenticated")
     call.update(outcome="success", message=detail)
 
 

@@ -23,7 +23,7 @@ MAC_PATH = "/api/scenario/mac-list"
 
 
 def request(path, body=b"", method="POST", **headers):
-    fields = {"Host": HOST, "Content-Length": str(len(body))}
+    fields = {"Host": HOST, "Content-Length": str(len(body)), "Accept-Language": "zh-CN"}
     if method == "POST":
         fields["Origin"] = "http://" + HOST
     if body:

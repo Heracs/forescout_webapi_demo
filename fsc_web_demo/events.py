@@ -5,6 +5,7 @@ from . import actions, forescout, hosts, storage
 from .actions import ActionError, saved_password
 from .config import DEMO_TAGS
 from .mac import validate_mac
+from .i18n import t
 
 OPERATIONS = ("mapping", "fields", "locate", "query", "preview-update", "preview-clear", "update", "clear")
 
@@ -12,9 +13,9 @@ OPERATIONS = ("mapping", "fields", "locate", "query", "preview-update", "preview
 def _tags(mapping):
     tags = [mapping[k] for k in storage.EVENT_KEYS if mapping.get(k)]
     if not mapping.get("risk"):
-        raise ActionError("请先配置风险等级属性。")
+        raise ActionError(t("api.event.risk"))
     if not all(forescout.valid_property_tag(tag) for tag in tags) or len(set(tags)) != len(tags):
-        raise ActionError("请填写有效且不重复的 Property Tag。")
+        raise ActionError(t("api.event.tags"))
     return tags
 
 
@@ -29,7 +30,7 @@ def _execute(env, mapping, operation, form):
     elif kind == "ip" and forescout.valid_host_ip(address):
         ip = address
     else:
-        raise ActionError("请检查终端地址和地址类型。")
+        raise ActionError(t("api.event.address"))
 
     def read(tags=()):
         return forescout.webapi_host(server, env["webapi_username"], saved_password(env, "webapi"),
@@ -41,18 +42,18 @@ def _execute(env, mapping, operation, form):
     if operation == "query":
         return read(tags)
     if not forescout.valid_host_ip(ip):
-        raise ActionError("请先按 MAC 定位终端。")
+        raise ActionError(t("api.event.locate"))
 
     if operation in ("update", "preview-update"):
         level = form.get("level", "")
         if level not in ("HIGH", "MEDIUM", "LOW"):
-            raise ActionError("请选择风险等级。")
+            raise ActionError(t("api.event.level"))
         props = {mapping["risk"]: level}
         for key in ("threat", "source"):
             value = form.get(key, "").strip()
             if mapping[key] and value:
                 if len(value) > 128 or not value.isprintable():
-                    raise ActionError("事件来源和威胁类型须为 128 个字符以内的单行文本。")
+                    raise ActionError(t("api.event.text"))
                 props[mapping[key]] = value
         send, payload = hosts.update, {"properties": props}
     else:
@@ -60,7 +61,7 @@ def _execute(env, mapping, operation, form):
     if operation.startswith("preview-"):
         return hosts.preview(ip, **payload)
     if form.get("confirm") != "yes":
-        raise ActionError("请先确认目标终端和操作范围。")
+        raise ActionError(t("api.event.confirm"))
     actions._require_dex(env)
     password = saved_password(env, "dexapi")
     # 确认窗口中的 IP 只能用于核对。地址漂移或定位失败则不进行任何 DEX 写入。
@@ -68,7 +69,7 @@ def _execute(env, mapping, operation, form):
     if kind == "mac":
         lookup = read()
         if not lookup["success"]:
-            lookup["message"] += " 未执行 DEX 写入。"
+            lookup["message"] = t("api.event.not_written", message=lookup["message"])
             return lookup
         ip, calls = lookup["data"]["ip"], lookup["api_calls"]
     result = send(server, env["dexapi_account"], env["dexapi_username"], password, ip,
@@ -102,7 +103,7 @@ def _suggest(properties):
 
 def run(context, operation, form):
     if operation not in OPERATIONS:
-        raise ActionError("未知的安全事件操作。")
+        raise ActionError(t("api.event.unknown"))
     saving = operation == "mapping"
     writing = operation in ("update", "clear")
     allowed = storage.EVENT_KEYS if saving else (
@@ -110,15 +111,15 @@ def run(context, operation, form):
     if operation == "fields":
         allowed = ("auto",)
     if form.keys() - set(allowed):
-        raise ActionError("安全事件表单包含无效字段。")
+        raise ActionError(t("api.event.invalid"))
     with actions._exclusive_write() if saving or writing else nullcontext():
         with storage.connection(write=saving) as db:
             env = actions.check_context(db, context)
             if not env:
-                raise ActionError("请先配置并启用演示环境。")
+                raise ActionError(t("api.environment_required"))
             if saving:
                 mapping = {k: form.get(k, "").strip() for k in storage.EVENT_KEYS}
-                return dict(success=True, message="属性映射已保存。", api_calls=[],
+                return dict(success=True, message=t("api.event.saved"), api_calls=[],
                             data=_save_mapping(db, env, mapping))
             mapping = storage.event_mapping(db, env["id"])
 
@@ -132,13 +133,13 @@ def run(context, operation, form):
                 with actions._exclusive_write(), storage.connection(write=True) as db:
                     current = actions.check_context(db, context)
                     info.update(_save_mapping(db, current, suggested))
-                result["message"] = "已自动映射风险等级、威胁类型和事件来源。"
+                result["message"] = t("api.event.auto")
                 return result
             if not mapping:
                 if suggested:
-                    result["message"] = "已匹配部分或自定义属性，请核对后确认映射。"
+                    result["message"] = t("api.event.partial")
                 elif not info["properties"]:
-                    result["message"] = "未找到可用的 DEX 属性，可手填 Property Tag。"
+                    result["message"] = t("api.event.no_match")
         if not writing and result["api_calls"] and not operation.startswith("preview-"):
             with storage.connection() as db:
                 actions.check_context(db, context)

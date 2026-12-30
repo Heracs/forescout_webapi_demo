@@ -8,8 +8,8 @@ from contextlib import contextmanager
 from unittest import TestCase
 from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from fsc_web_demo import actions, config, storage, security
-from fsc_web_demo.security import obfuscate, deobfuscate, mask_basic_auth, mask_jwt, mask_password
+from fsc_web_demo import actions, config, forescout, storage, security
+from fsc_web_demo.security import obfuscate, deobfuscate
 
 
 def test_obfuscate_roundtrip():
@@ -21,9 +21,12 @@ def test_obfuscate_roundtrip():
     print("test_obfuscate_roundtrip PASSED")
 
 
-def test_auth_secrets_have_no_visible_prefix():
-    for value in ("", "short", "visible-prefix-should-not-appear" * 3):
-        assert mask_basic_auth(value) == mask_jwt(value) == mask_password(value) == "********"
+def test_copy_excludes_auth_headers():
+    for path, auth in ((forescout.DEX_PATH, "Basic synthetic"), ("/api/hostfields", "sample.jwt.value")):
+        headers = {"Accept": "application/hal+json", "Authorization": auth}
+        copied = forescout.share_call({"path": path, "request_headers": headers})
+        assert copied["request_headers"] == {"Accept": headers["Accept"]}
+        assert auth not in str(copied)
 
 
 def test_demo_self_signed_certificate_first_use_and_rotation():
@@ -95,9 +98,11 @@ def test_response_size_and_interrupted_transfer():
         assert conn.request.call_count == 3
 
 
-def test_mask_password():
-    assert mask_password("anything") == "********"
-    print("test_mask_password PASSED")
+def test_copy_masks_login_form_and_token():
+    copied = forescout.share_call(dict(path="/api/login", request="username=reader&password=sample",
+                                      response="synthetic.jwt.value"))
+    assert copied["request"] == "username=********&password=********"
+    assert copied["response"] and "synthetic" not in str(copied)
 
 
 def test_normalize_server():
@@ -257,7 +262,9 @@ def test_clear_one_group():
 
 
 if __name__ == "__main__":
-    for name, test in list(globals().items()):
-        if name.startswith("test_"):
-            test()
-    print("All security tests PASSED")
+    from fsc_web_demo.i18n import use_language
+    with use_language("zh-CN"):
+        for name, test in list(globals().items()):
+            if name.startswith("test_"):
+                test()
+        print("All security tests PASSED")

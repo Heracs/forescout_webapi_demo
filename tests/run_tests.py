@@ -14,7 +14,8 @@ import unittest
 
 
 MODULES = ("test_mac", "test_security", "test_server", "test_storage",
-           "test_template", "test_forescout", "test_hosts", "test_events", "test_host_query")
+           "test_template", "test_forescout", "test_hosts", "test_events", "test_host_query",
+           "test_i18n", "test_search")
 _blocked = []
 
 
@@ -54,8 +55,11 @@ def _run_modules(result):
 
 def run_offline():
     sys.addaudithook(_deny_network)
+    from fsc_web_demo.i18n import use_language
     runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=2, buffer=True)
-    result = runner.run(_run_modules)
+    # Original tests assert Chinese messages. Language selection has its own HTTP tests.
+    with use_language("zh-CN"):
+        result = runner.run(_run_modules)
     failed = len(result.failures) + len(result.errors)
     skipped = len(result.skipped)
     passed = result.testsRun - failed - skipped
@@ -184,6 +188,10 @@ def main():
         for path in (source / "fsc_web_demo").glob("*.py"):
             shutil.copyfile(path, root / "fsc_web_demo" / path.name)
         static = Path("fsc_web_demo", "static")
+        locales = Path("fsc_web_demo", "locales")
+        (root / locales).mkdir()
+        for name in ("en.json", "zh-CN.json"):
+            shutil.copyfile(source / locales / name, root / locales / name)
         (root / static).mkdir()
         for name in ("app.css", "app.js"):
             asset = static / name
@@ -197,7 +205,7 @@ def main():
         env = {key: tmp for key in ("TMPDIR", "TEMP", "TMP", "HOME")}
         if "SystemRoot" in os.environ:
             env["SystemRoot"] = os.environ["SystemRoot"]
-        command = ("import sys; sys.path.insert(0, 'tests'); "
+        command = ("import sys; sys.path[:0] = ['tests', '.']; "
                    "import run_tests; sys.exit(run_tests.run_offline())")
         return subprocess.run([sys.executable, "-IB", "-c", command],
                               cwd=root, env=env).returncode

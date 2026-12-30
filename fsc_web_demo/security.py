@@ -1,5 +1,5 @@
 # fsc_web_demo/security.py
-"""本地密码混淆、脱敏及出站 HTTPS"""
+"""本地密码混淆及出站 HTTPS"""
 import base64
 import hashlib
 import http.client
@@ -8,7 +8,8 @@ import ssl
 import time
 from contextlib import closing
 
-from .config import DEX_RESPONSE_LIMIT, WEB_RESPONSE_LIMIT, OBFUSCATION_KEY, MASK_PASSWORD
+from .config import DEX_RESPONSE_LIMIT, WEB_RESPONSE_LIMIT, OBFUSCATION_KEY
+from .i18n import t
 
 _KEY = (OBFUSCATION_KEY * 4).encode()  # 足够长度
 
@@ -27,15 +28,6 @@ def deobfuscate(encoded: str) -> str:
     """还原混淆字符串；不忽略已损坏的编码字符。"""
     b = base64.b64decode(encoded.encode("ascii"), altchars=b"-_", validate=True)
     return _xor_bytes(b).decode("utf-8")
-
-
-def mask_password(pwd: str) -> str:
-    """密码统一脱敏。"""
-    return MASK_PASSWORD
-
-
-# 登录令牌、Basic 认证头和密码一律整体隐藏。
-mask_basic_auth = mask_jwt = mask_password
 
 
 # 仅在本次 Demo 进程内记住自签名证书，无需用户在页面操作。
@@ -92,18 +84,18 @@ def https_request(server, method, path, headers, body, timeout, fingerprint=""):
                 expected = response.length
                 content = response.read(limit + 1)
                 if len(content) > limit:
-                    result.update(too_large=True, error="响应超过读取上限。", size_bytes=len(content))
+                    result.update(too_large=True, error=t("api.http.large"), size_bytes=len(content))
                 elif expected is not None and len(content) != expected:
-                    result["error"] = "响应传输不完整。"
+                    result["error"] = t("api.http.incomplete")
                 else:
                     result["body"] = content
     except ssl.SSLCertVerificationError:
-        result["error"] = "服务器证书已变化或验证失败，未发送凭据。请核对服务器地址和证书。"
+        result["error"] = t("api.http.certificate")
     except (socket.timeout, TimeoutError):
-        result["error"] = "请求超时。"
+        result["error"] = t("api.http.timeout")
     except ssl.SSLError:
-        result["error"] = "TLS 连接失败，请检查服务器证书及 HTTPS 配置。"
+        result["error"] = t("api.http.tls")
     except (OSError, http.client.HTTPException, ValueError):
-        result["error"] = "连接失败或响应不完整，请检查服务器及网络。"
+        result["error"] = t("api.http.connection")
     result["elapsed_ms"] = round((time.monotonic() - started) * 1000)
     return result

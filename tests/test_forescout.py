@@ -112,6 +112,20 @@ def test_dex_add_and_delete():
         check_safe(result)
 
 
+def test_dex_checks_explicit_list_members_for_normal_and_test_writes():
+    for operation, message in ((forescout.fsapi_add_list_value, "Added to [1] lists."),
+                               (forescout.fsapi_delete_list_value, "Deleted from [1] lists.")):
+        for member, outcome in (("02:00:00:AB:CD:EF", "success"), ("020000000001", "unknown"),
+                                ("not-a-mac", "unknown")):
+            root = ET.fromstring(xml(message))
+            ET.SubElement(ET.SubElement(root, "LIST", NAME=LIST), "VALUE").text = member
+            for probe in (False, True):
+                with transport(reply(ET.tostring(root))):
+                    result = operation(*DEX, LIST, MAC, probe=probe)
+                assert result["success"] == (outcome == "success")
+                assert result["api_calls"][0]["outcome"] == outcome
+
+
 def test_dex_timeout_and_write_outcomes():
     for response, outcome in (
             (reply(b"", None, sent=False, error="证书未信任"), "not_executed"),
@@ -184,6 +198,14 @@ def test_dex_status_masks_fragments_but_keeps_ordinary_messages():
         result = forescout.test_fsapi_auth(SERVER, "F", "A", "z")
     assert result["api_calls"][0]["fsapi_code"] == "FSAPI_OK"
     assert result["api_calls"][0]["fsapi_message"] == ordinary
+
+
+def test_dex_status_hides_credentials_embedded_in_urls():
+    url = "https://demo+reader:test-marker@docs.invalid/page"
+    for value in (url, quote_plus(url)):
+        with transport(reply(xml("Check " + value))):
+            result = forescout.test_fsapi_auth(*DEX)
+        assert result["success"] and "test-marker" not in str(result)
 
 
 def test_webapi_login_and_field_count():
@@ -317,6 +339,21 @@ def test_dex_field_candidates_use_only_unique_string_tags():
         assert result["success"] and result["data"]["properties"] == []
 
 
+def test_field_discovery_allows_usernames_within_names_but_hides_exact_values():
+    tags = ["Demo_Risk_Level", "Demo_Source", "Demo_Event"]
+    rows = [dict(name="fsapi_" + tag, type="string", label=tag) for tag in tags]
+    for username in ("api", "Demo"):
+        items = rows + [dict(rows[0], name="fsapi_Hidden", label=username), dict(name=username)]
+        body = json.dumps({"hostFields": items}).encode()
+        for query in (forescout.webapi_dex_fields, forescout.test_webapi):
+            with transport(reply(TOKEN), reply(body)):
+                result = query(SERVER, username, PASSWORD)
+            fields = result["api_calls"][-1]["fields"]
+            assert fields[:3] == [row["name"] for row in rows] and username not in fields
+            if query == forescout.webapi_dex_fields:
+                assert [p["tag"] for p in result["data"]["properties"]] == tags
+
+
 def test_host_lookup_ip_and_mac_selected_fields_and_safe_copy():
     ip = "192.0.2.5"
     fields = {"fsapi_Risk": {"timestamp": 123456, "value": "HIGH", "extra": PASSWORD},
@@ -414,7 +451,9 @@ def mac_demo():
 
 def request_logs(rid):
     with storage.connection() as db:
-        return storage.get_logs(db, storage.active_id(db), rid)
+        rows = db.execute("SELECT * FROM api_logs WHERE environment_id=? AND request_id=? ORDER BY id DESC",
+                          (storage.active_id(db), rid))
+        return [dict(row) for row in rows]
 
 
 def test_mac_demo_dex_only():
@@ -691,6 +730,8 @@ def test_list_checks_storage_errors_preserve_targets():
 
 
 if __name__ == "__main__":
-    suite = unittest.TestSuite(unittest.FunctionTestCase(fn)
-                               for name, fn in globals().items() if name.startswith("test_"))
-    sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+    from fsc_web_demo.i18n import use_language
+    with use_language("zh-CN"):
+        suite = unittest.TestSuite(unittest.FunctionTestCase(fn)
+                                   for name, fn in globals().items() if name.startswith("test_"))
+        sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

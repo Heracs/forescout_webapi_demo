@@ -33,7 +33,7 @@ def test_detail_end_to_end_no_catalog_or_dex_no_persistence():
                   comp_application=[dict(timestamp=1717000001, value=dict(app_name="应用", app_version="1"))],
                   service_installed=[dict(timestamp=1717000002, value="服务" + str(n)) for n in range(225)],
                   **{"in-group": [dict(value="A")], "fsapi_Demo_Risk_Level": dict(value="HIGH")})
-    response = host_reply(id=1, ip=IP, mac=MAC, ipv6=[], fields=fields)
+    response = host_reply(id=9007199254740993, ip=IP, mac=MAC, ipv6=[], fields=fields)
     with database(), transport(reply(TOKEN), response) as send:
         web_only()
         with storage.connection() as db:
@@ -44,6 +44,8 @@ def test_detail_end_to_end_no_catalog_or_dex_no_persistence():
         login, call = result["api_calls"]
         assert login["path"] == "/api/login"
         assert json.loads(call["response"]) == json.loads(response["body"])
+        assert '"id": 9007199254740993' in call["pretty_response"]
+        assert json.loads(call["pretty_response"]) == json.loads(response["body"])
         assert call["size_bytes"] == len(response["body"]) > config.PREVIEW_LIMIT
         sent_login, sent_get = send.call_args_list
         assert sent_login.args[1:3] == ("POST", "/api/login")
@@ -52,6 +54,26 @@ def test_detail_end_to_end_no_catalog_or_dex_no_persistence():
                                  None, config.QUERY_TIMEOUT, "")
         with storage.connection() as db:
             assert list(db.iterdump()) == before
+
+
+def test_detail_from_list_checks_mac_without_an_extra_request():
+    body = urlencode(dict(address=IP, expected_mac=MAC)).encode()
+    with database():
+        web_only()
+        for mac in ("02:00:00:AB:CD:EF", None, ""):
+            with transport(reply(TOKEN), host_reply(ip=IP, mac=mac)) as send:
+                assert post(API, body, **HEADERS)["success"]
+                assert send.call_count == 2 and send.call_args.args[2] == "/api/hosts/ip/" + IP
+        for lang, prompt in (("zh-CN", "重新查询"), ("en", "Run the search again")):
+            with transport(reply(TOKEN), host_reply(ip=IP, mac="020000000002")) as send:
+                result = post(API, body, Cookie="fsc_lang=" + lang, **HEADERS)
+                assert not result["success"] and prompt in result["message"]
+                assert not result["api_calls"][-1]["response"] and not result["data"]
+                assert send.call_count == 2 and "020000000002" not in str(result)
+        with transport() as send:
+            for address, expected in ((IP, "invalid"), (MAC, MAC)):
+                post(API, urlencode(dict(address=address, expected_mac=expected)).encode(), 400, **HEADERS)
+            send.assert_not_called()
 
 
 def test_detail_mac_formats_without_ip_and_custom_tags():
@@ -141,13 +163,15 @@ def test_detail_short_account_names_do_not_remove_host_structure():
 def test_detail_service_account_preserves_service_fields_and_masks_uri_credentials():
     fields = dict(service=[dict(value="Credential Manager")], service_installed=[dict(value="Windows Update")],
                   http_uri=dict(value="/demo?pwd=abc42"), notes=dict(value="api_key%3Dopaque-value"),
-                  nested=dict(value=dict(pwd="do-not-share", app_name="Editor")))
+                  nested=dict(value=dict(pwd="do-not-share", app_name="Editor")),
+                  description=dict(value="Link https://guest:sample-marker@example.invalid/page"))
     with transport(reply(TOKEN), host_reply(ip=IP, fields=fields)):
         result = host_query.webapi_host_detail(SERVER, "service", "abc42", "ip", IP)
     text = result["api_calls"][-1]["response"]
     shown = json.loads(text)["host"]["fields"]
     assert shown["service"] == fields["service"] and shown["service_installed"] == fields["service_installed"]
     assert "Editor" in text and not any(s in text for s in ("abc42", "opaque-value", "do-not-share"))
+    assert "sample-marker" not in str(result)
 
 
 def test_detail_authentication_permissions_not_found_and_limits():

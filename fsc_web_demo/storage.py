@@ -331,11 +331,3 @@ def get_requests(db, env_id):
 def get_request(db, env_id, rid):
     row = db.execute(_REQUEST_SELECT + " AND r.id=?", (env_id, rid)).fetchone()
     return dict(row) if row else None
-
-
-def get_logs(db, env_id, rid):
-    rows = db.execute("""
-        SELECT id, environment_id, request_id, action, result, created_at, summary
-        FROM api_logs WHERE environment_id=? AND request_id=? ORDER BY created_at DESC, id DESC
-    """, (env_id, rid))
-    return [dict(row) for row in rows]

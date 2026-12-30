@@ -28,7 +28,8 @@ def test_host_query_requires_only_web_api():
                  dexapi_password_set=False, name='QA <lab>')
     html = page_host_query(web)
     assert 'aria-current="page">终端信息查询' in html and 'QA &lt;lab&gt;' in html
-    assert 'action="/api/scenario/host-query"' in html and html.count("<input ") == 1
+    single = html.split('action="/api/scenario/host-query"', 1)[1].split("</form>", 1)[0]
+    assert single.count("<input ") == 1 and 'name="address"' in single
     assert 'name="address"' in html and "192.168.1.100" in html and ">查询</button>" in html
     assert "hidden-web" not in html and 'id="host-result"' in html and 'id="log-panel"' in html
     for view in (page_setup, page_security_event, page_scenario1_request, page_scenario1_admin):
@@ -210,7 +211,9 @@ def test_pages_use_local_assets():
 
 
 if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(name, "PASSED")
+    from fsc_web_demo.i18n import use_language
+    with use_language("zh-CN"):
+        for name, fn in list(globals().items()):
+            if name.startswith("test_"):
+                fn()
+                print(name, "PASSED")

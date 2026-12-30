@@ -3,6 +3,7 @@ import base64
 import re
 
 from . import config, forescout, security
+from .i18n import t
 
 
 def _invalid(message):
@@ -12,26 +13,26 @@ def _invalid(message):
 def _requests(ip, properties, tags):
     """预览和发送共用，先校验全部属性，避免清除到一半才遇到错误输入。"""
     if not forescout.valid_host_ip(ip):
-        raise ValueError("请指定有效的终端 IPv4 地址。")
+        raise ValueError(t("api.hosts.invalid_ip"))
     if isinstance(properties, dict) and tags is None:
         action = "update"
         tags = list(properties)
         for value in properties.values():
             if (not isinstance(value, str) or not value.strip()
                     or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", value)):
-                raise ValueError("请提供有效的非空属性值。")
+                raise ValueError(t("api.hosts.empty"))
     elif properties is None and isinstance(tags, (list, tuple)):
         action = "delete"
     else:
-        raise ValueError("请指定上报的属性或待清除的属性。")
-    if (not 1 <= len(tags) <= 3 or not all(forescout.valid_property_tag(t) for t in tags)
+        raise ValueError(t("api.hosts.select"))
+    if (not 1 <= len(tags) <= 3 or not all(forescout.valid_property_tag(tag) for tag in tags)
             or len(set(tags)) != len(tags)):
-        raise ValueError("请指定 1 至 3 个有效且不同的 Property Tag。")
+        raise ValueError(t("api.hosts.tags"))
 
     groups = [properties] if action == "update" else [{tag: None} for tag in tags]
     calls = []
     for i, group in enumerate(groups, 1):
-        step = "更新终端属性" if action == "update" else f"清除终端属性（{i}/{len(groups)}）"
+        step = t("api.step.update") if action == "update" else t("api.step.clear", index=i, total=len(groups))
         calls.append(dict(api="DEX", step=step, method="POST", path=forescout.HOSTS_PATH,
                           request_headers={"Content-Type": "application/xml", "Accept": "application/xml"},
                           request=forescout._build_fsapi_host_payload(action, ip, group),
@@ -56,11 +57,11 @@ def _receipt(call, raw, action, ip, secrets):
     if code:
         call.update(forescout._safe_status(code, message, secrets))
     if call["http_status"] in (400, 401, 403, 404, 405) or (code and code != "FSAPI_OK"):
-        call.update(outcome="failed", message=call["message"] or "DEX 拒绝请求，请检查终端、属性及授权。")
+        call.update(outcome="failed", message=call["message"] or t("api.hosts.denied"))
         return
     call["outcome"] = "unknown"
     if call["message"] or not code:
-        call["message"] = (call["message"] or "DEX 回执无效。") + " 请核对终端属性，勿重复发送。"
+        call["message"] = t("api.hosts.review", message=call["message"] or t("api.hosts.invalid"))
         return
 
     # 实机 update 用 [3] properties，delete 和原厂示例用 1 properties。
@@ -74,11 +75,12 @@ def _receipt(call, raw, action, ip, secrets):
     targets = re.findall(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b", message)
     if (any(addr != ip for addr in targets) or re.search(conflict, message, re.I)
             or (counts and call["reported_count"] != call["requested_count"])):
-        call["message"] = "DEX 回执与请求不一致，请核对终端属性。"
+        call["message"] = t("api.hosts.conflict")
         return
     count = call["reported_count"]
-    suffix = "，数量未核实。" if count is None else f"，DEX 报告处理 {count} 项。"
-    call.update(outcome="success", message=call["step"] + "请求成功" + suffix)
+    message = (t("api.hosts.unverified", step=call["step"]) if count is None
+               else t("api.hosts.processed", step=call["step"], count=count))
+    call.update(outcome="success", message=message)
 
 
 def _send(server, account, username, password, ip, fingerprint, *, properties=None, tags=None):
@@ -87,7 +89,7 @@ def _send(server, account, username, password, ip, fingerprint, *, properties=No
     except ValueError as exc:
         return _invalid(str(exc))
     if not all(isinstance(s, str) and s.strip() for s in (server, account, username, password)):
-        return _invalid("请先配置 DEX 连接。")
+        return _invalid(t("api.hosts.connection"))
     auth = base64.b64encode(f"{username}@{account}:{password}".encode()).decode("ascii")
     secrets = (server, account, username, password.strip(), auth[:8], security.obfuscate(password))
     action = "update" if properties is not None else "delete"
@@ -104,10 +106,11 @@ def _send(server, account, username, password, ip, fingerprint, *, properties=No
     result = forescout._result(calls, data)
     if action == "delete" and len(requests) > 1:
         if result["success"]:
-            suffix = "，数量未核实。" if data["reported_count"] is None else "。"
-            result["message"] = f"{len(calls)} 次清除请求均成功" + suffix
+            key = "api.hosts.clear_unverified" if data["reported_count"] is None else "api.hosts.cleared"
+            result["message"] = t(key, count=len(calls))
         else:
-            result["message"] = f"已完成 {len(calls)-1}/{len(requests)} 次清除请求，已停止。" + result["message"]
+            result["message"] = t("api.hosts.clear_stopped", done=len(calls) - 1,
+                                  total=len(requests), message=result["message"])
     return result
 
 

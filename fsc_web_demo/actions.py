@@ -7,6 +7,7 @@ import threading
 from contextlib import contextmanager, nullcontext
 
 from . import config, forescout, storage
+from .i18n import t
 from .mac import normalize_mac
 from .security import deobfuscate, obfuscate
 
@@ -20,11 +21,11 @@ class ActionError(ValueError):
 
 def saved_password(env, service):
     if not env[service + "_username"] or not env[service + "_password"]:
-        raise ActionError("请先配置 Web API 账号。" if service == "webapi" else "请先配置 DEX 账号。")
+        raise ActionError(t("env.web_required") if service == "webapi" else t("env.dex_required"))
     try:
         return deobfuscate(env[service + "_password"])
     except ValueError:
-        raise ActionError("已保存的密码不可用，请重新配置。") from None
+        raise ActionError(t("env.password_unavailable")) from None
 
 
 # DEX 写入与环境变更共用一把锁。忙时直接提示，不让旧操作排队。
@@ -35,7 +36,7 @@ write_lock = threading.Lock()
 def _exclusive_write(context=None, rid=None):
     if not write_lock.acquire(blocking=False):
         data = request_status(context, rid)["data"] if rid is not None else None
-        raise ActionError("正在执行写操作，请稍后再试。", 409, data)
+        raise ActionError(t("env.busy"), 409, data)
     try:
         yield
     finally:
@@ -57,7 +58,7 @@ def normalize_server(value):
         elif all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
                  for label in labels):
             return host
-    raise ActionError("请填写 IPv4 地址或域名，仅支持 HTTPS 443，不含账号或接口路径。")
+    raise ActionError(t("env.invalid_host"))
 
 
 def _account(form, current, service, server, saving):
@@ -71,7 +72,7 @@ def _account(form, current, service, server, saving):
     if saving and not any(account.values()) and not password:
         return {**account, key: ""}
     if not all(account.values()):
-        raise ActionError(f"请填写完整的 {label} 账号信息。")
+        raise ActionError(t("env.credentials", label=label))
     if password:
         encoded = obfuscate(password)
     else:
@@ -79,12 +80,12 @@ def _account(form, current, service, server, saving):
                 and str(current["version"]) == form.get("version")
                 and current["server"] == server and current[key]
                 and all(current[k] == v for k, v in account.items())):
-            raise ActionError(f"请重新输入 {label} 密码。")
+            raise ActionError(t("env.password", label=label))
         encoded = current[key]
         try:
             deobfuscate(encoded)
         except ValueError:
-            raise ActionError(f"已保存的 {label} 密码不可用，请重新输入。") from None
+            raise ActionError(t("env.saved_password", label=label)) from None
     return {**account, key: encoded}
 
 
@@ -100,7 +101,7 @@ def resolve_credentials(form, current, service=None):
     changed = current.get("server") != server
     if changed:
         if current.get("has_records") or current.get("has_cleanup"):
-            raise ActionError("已有登记记录或待清理项，更换服务器请新建环境。", 409)
+            raise ActionError(t("env.server_locked"), 409)
         values["cert_fingerprint"] = ""
     for group in ("webapi", "dexapi"):
         account = _account(form, current, group, server, saving=True)
@@ -109,7 +110,7 @@ def resolve_credentials(form, current, service=None):
             values[group + "_summary"] = ""
             values[group + "_tested_at"] = ""
     if not (values["webapi_password"] or values["dexapi_password"]):
-        raise ActionError("请至少配置一组完整的 Web API 或 DEX 账号。")
+        raise ActionError(t("env.account_required"))
     return values
 
 
@@ -120,18 +121,18 @@ def check_context(db, form):
     version = active["version"] if active else 0
     if (form.get("active_id") != str(env_id)
             or form.get("active_version") != str(version)):
-        raise ActionError("当前环境或配置已变化，请刷新页面后重试。", 409)
+        raise ActionError(t("env.changed"), 409)
     return active
 
 
 def _save(db, form, current, target, environments):
     name = form.get("name", "").strip()
     if not name:
-        raise ActionError("请填写环境名称。")
+        raise ActionError(t("env.name"))
     if any(e is not target and e["name"].casefold() == name.casefold() for e in environments):
-        raise ActionError("环境名称已存在，请换一个名称。")
+        raise ActionError(t("env.duplicate"))
     if target and (not current or current["id"] != target["id"]):
-        raise ActionError("请先切换到要编辑的环境。", 409)
+        raise ActionError(t("env.switch_first"), 409)
     old = {**current, **target} if target else {}
     values = resolve_credentials(form, old)
     values.update(name=name, version=old.get("version", 0) + 1)
@@ -141,7 +142,7 @@ def _save(db, form, current, target, environments):
             storage.set_event_mapping(db, target["id"], None)
     env_id = storage.save_environment(db, values)
     storage.set_active(db, env_id)
-    return "环境配置已保存。"
+    return t("env.saved")
 
 
 def change_environment(operation, form):
@@ -153,36 +154,36 @@ def change_environment(operation, form):
             if not target:
                 if operation == "save" and form.get("environment_id") == form.get("version") == "0":
                     return _save(db, form, current, None, environments)
-                raise ActionError("目标环境不存在，请刷新页面。", 409)
+                raise ActionError(t("env.missing"), 409)
             if form.get("version") != str(target["version"]):
-                raise ActionError("环境版本已变化，请刷新页面。", 409)
+                raise ActionError(t("env.version"), 409)
             if operation == "save":
                 return _save(db, form, current, target, environments)
             env_id = target["id"]
             is_active = current and current["id"] == env_id
             if operation == "delete":
                 if form.get("confirm") != "yes":
-                    raise ActionError("请确认删除环境。")
+                    raise ActionError(t("env.confirm_delete"))
                 if target["has_records"] or target["has_cleanup"]:
-                    raise ActionError("有登记记录或待清理项，请保留环境。", 409)
+                    raise ActionError(t("env.keep"), 409)
                 if is_active:
                     storage.set_active(db, 0)
                 storage.delete_environment(db, env_id)
-                return "环境已删除。"
+                return t("env.deleted")
             # 重新激活时递增版本，使切换 A → B → A 前的旧页面失效。
             change = {"id": env_id, "version": target["version"] + 1}
             if operation == "switch":
                 if not target["enabled"]:
-                    raise ActionError("请先启用该环境。", 409)
+                    raise ActionError(t("env.enable_first"), 409)
                 storage.set_active(db, env_id)
-                message = "已切换环境。"
+                message = t("env.switched")
             elif operation in ("enable", "disable"):
                 change["enabled"] = int(operation == "enable")
                 if is_active and operation == "disable":
                     storage.set_active(db, 0)
-                message = "环境已启用。" if change["enabled"] else "环境已停用。"
+                message = t("env.enabled") if change["enabled"] else t("env.disabled")
             else:
-                raise ActionError("不支持的环境操作。")
+                raise ActionError(t("env.operation"))
             storage.save_environment(db, change)
             return message
 
@@ -212,13 +213,13 @@ def _test_environment(form):
             return None
         if not current or (form.get("environment_id"), form.get("version")) != (
                 str(current["id"]), str(current["version"])):
-            raise ActionError("测试目标已变化，请刷新页面后重试。", 409)
+            raise ActionError(t("env.target_changed"), 409)
         return current
 
 
 def test_connection(service, form):
     if service not in ("webapi", "dexapi"):
-        raise ActionError("未知的连接测试。")
+        raise ActionError(t("env.unknown_test"))
     # 一次 DEX 测试使用同一套表单参数。网络调用期间不持有数据库连接。
     with _exclusive_write() if service == "dexapi" else nullcontext():
         current = _test_environment(form)
@@ -257,7 +258,7 @@ def _check_list(env_id, name, credentials, pin, calls):
             with storage.connection(write=True) as db:
                 log_id = storage.begin_list_check(db, env_id, name, mac)
         except sqlite3.Error:
-            return dict(list_name=name, status="failed", message="未能记录临时 MAC，已跳过检查。", cleanup=None)
+            return dict(list_name=name, status="failed", message=t("cleanup.skipped"), cleanup=None)
     start = len(calls)
     try:
         added = forescout.fsapi_add_list_value(*args, probe=True)
@@ -268,9 +269,9 @@ def _check_list(env_id, name, credentials, pin, calls):
             removed = forescout.fsapi_delete_list_value(*args, probe=True)
             calls.extend(removed["api_calls"])
             status = "available" if removed["success"] else "review"
-            message = "临时值添加和清理均已确认。" if removed["success"] else "清理未确认。" + removed["message"]
+            message = t("cleanup.success") if removed["success"] else t("cleanup.unconfirmed", detail=removed["message"])
     except Exception:
-        status, message = "review", "测试中断，未取得可靠回执。"
+        status, message = "review", t("cleanup.interrupted")
 
     for call in calls[start:]:
         call["step"] += " · " + name
@@ -279,10 +280,10 @@ def _check_list(env_id, name, credentials, pin, calls):
             with storage.connection(write=True) as db:
                 storage.end_list_check(db, env_id, log_id)
         except sqlite3.Error:
-            status, message = "review", "本地待清理记录未更新。"
+            status, message = "review", t("cleanup.not_saved")
     cleanup = None
     if status == "review":
-        message += "请在原列表核对临时 MAC。"
+        message = t("cleanup.review", detail=message)
         cleanup = dict(id=log_id, list_name=name, mac=mac)
     return dict(list_name=name, status=status, message=message, cleanup=cleanup)
 
@@ -291,12 +292,12 @@ def confirm_cleanup(form):
     log_id = form.get("log_id", "")
     if (form.get("confirm") != "yes" or not re.fullmatch(r"[1-9][0-9]{0,18}", log_id)
             or int(log_id) >= 2**63):
-        raise ActionError("请核对原列表和临时 MAC，再确认已清理。")
+        raise ActionError(t("cleanup.confirm"))
     with _exclusive_write(), storage.connection(write=True) as db:
         env = check_context(db, form)
         if not env or not storage.confirm_cleanup(db, env["id"], int(log_id)):
-            raise ActionError("当前环境没有这条待核对记录，请刷新页面。", 409)
-    return dict(success=True, message="已记录人工核对结果，未调用 Forescout API。", data={}, api_calls=[])
+            raise ActionError(t("cleanup.missing"), 409)
+    return dict(success=True, message=t("cleanup.recorded"), data={}, api_calls=[])
 
 
 # ─── MAC List ────────────────────────────────────────────
@@ -313,38 +314,38 @@ def _load_request(db, context, rid):
     env = check_context(db, context)
     row = env and storage.get_request(db, env["id"], rid)
     if not row:
-        raise ActionError("当前环境中不存在此登记。", 404)
+        raise ActionError(t("registration.missing"), 404)
     return env, row
 
 
 def request_status(context, rid):
     with storage.connection() as db:
         _, row = _load_request(db, context, rid)
-        return _result(row, "仅查询本地登记状态，未调用 Forescout API。")
+        return _result(row, t("registration.local"))
 
 
 def _require_dex(env):
     if not env or not all(env[k] for k in ("server", "dexapi_account", "dexapi_username", "dexapi_password")):
-        raise ActionError("请先选择环境并配置完整的 DEX 账号。")
+        raise ActionError(t("registration.dex_required"))
 
 
 def _list_args(env, name, mac):
     try:
         password = deobfuscate(env["dexapi_password"])
     except ValueError:
-        raise ActionError("已保存的 DEX 密码不可用，请重新输入。") from None
+        raise ActionError(t("registration.password")) from None
     return (env["server"], env["dexapi_account"], env["dexapi_username"],
             password, name, mac, env["cert_fingerprint"])
 
 
 def submit_request(form):
-    applicant = form.get("applicant", "").strip() or "演示用户"
+    applicant = form.get("applicant", "").strip() or t("registration.applicant_default")
     department = form.get("department", "").strip() or "IT"
-    purpose = form.get("purpose", "").strip() or "Demo测试"
+    purpose = form.get("purpose", "").strip() or t("registration.purpose_default")
     raw = form.get("mac", "").strip()
     target = form.get("list_name", "").strip()
     if target not in config.DEMO_LISTS:
-        raise ActionError("请选择指定的演示列表。")
+        raise ActionError(t("registration.list"))
     try:
         mac = normalize_mac(raw)
     except ValueError as exc:
@@ -356,7 +357,7 @@ def submit_request(form):
             args = _list_args(env, target, mac)
             rid = storage.add_request(db, env["id"], applicant, department, raw, mac, target, purpose)
             if rid is None:
-                raise ActionError("此 MAC 已登记或正在处理，请查看登记管理。", 409)
+                raise ActionError(t("registration.duplicate"), 409)
             row = storage.get_request(db, env["id"], rid)
         return _write_list(row, "approve", args)
 
@@ -365,21 +366,21 @@ def _confirm(row, form):
     action, decision = form.get("action"), form.get("decision")
     if (action not in ("approve", "revoke") or action != row["current_action"]
             or not row["confirmation_id"] or form.get("confirmation_id") != str(row["confirmation_id"])):
-        raise ActionError("待核对的操作已变化，请刷新后重新核对。", 409, _request_data(row))
+        raise ActionError(t("registration.review_changed"), 409, _request_data(row))
     if decision not in ("present", "absent"):
-        raise ActionError("尚未核实列表成员，请保留结果未知。")
+        raise ActionError(t("registration.unverified"))
     if decision == "present":
         if action == "approve" and form.get("managed") != "yes":
-            raise ActionError("请先确认该成员可由 Demo 管理，归属不清时保留结果未知。")
-        return "approved", "已人工核实成员仍在列表，可由 Demo 管理。"
+            raise ActionError(t("registration.ownership"))
+        return "approved", t("registration.confirmed")
     if action == "approve":
-        return "api_failed", "已人工核实列表中没有该成员，登记未生效。"
-    return "revoked", "已人工核实列表中没有该成员，删除已生效。"
+        return "api_failed", t("registration.absent")
+    return "revoked", t("registration.removed")
 
 
 def preview(context, kind):
     if kind not in ("webapi", "dexapi"):
-        raise ActionError("请选择可预览的操作。")
+        raise ActionError(t("registration.preview"))
     with storage.connection() as db:
         check_context(db, context)
     return forescout.preview(kind)
@@ -387,7 +388,7 @@ def preview(context, kind):
 
 def process_request(context, rid, verb, form):
     if verb not in ("revoke", "confirm") or (verb == "revoke" and form):
-        raise ActionError("不支持的登记操作或参数。")
+        raise ActionError(t("registration.invalid"))
     with _exclusive_write(context, rid):
         with storage.connection(write=True) as db:
             env, row = _load_request(db, context, rid)
@@ -395,17 +396,17 @@ def process_request(context, rid, verb, form):
                 status, message = _confirm(row, form)
                 if not storage.transition(db, env["id"], rid, "unknown", status,
                                           expected_action=row["current_action"]):
-                    raise ActionError("登记状态已变化，请核对。", 409, _request_data(row))
-                message += "未调用 Forescout API。"
+                    raise ActionError(t("registration.changed"), 409, _request_data(row))
+                message = t("registration.no_call", detail=message)
                 storage.log_request(db, env["id"], rid, verb, "success", message)
                 return _result(storage.get_request(db, env["id"], rid), message)
 
             if row["list_name"] not in config.DEMO_LISTS:
-                raise ActionError("原登记未指定有效的演示列表。")
+                raise ActionError(t("registration.invalid_list"))
             _require_dex(env)
             args = _list_args(env, row["list_name"], row["mac_normalized"])
             if not storage.transition(db, env["id"], rid, "approved", "processing", verb):
-                raise ActionError("登记状态已变化，请核对。", 409, _request_data(row))
+                raise ActionError(t("registration.changed"), 409, _request_data(row))
         return _write_list(row, verb, args)
 
 
@@ -418,17 +419,17 @@ def _write_list(row, verb, args):
         outcome = calls[-1]["outcome"]
     except Exception:
         # 协议层以外的意外中断也不能视为未发送，更不能回显原始异常。
-        calls, outcome, message = [], "unknown", "未取得可靠回执，请核对原列表，勿重复发送。"
+        calls, outcome, message = [], "unknown", t("registration.no_response")
     try:
         return _finish(row, verb, outcome, message, calls)
     except sqlite3.Error:
-        message = "本地结果保存失败，请核对原列表，勿重复发送。"
+        message = t("registration.save_failed")
         try:
             return _finish(row, verb, "unknown", message, calls)
         except sqlite3.Error:
             # 两次事务均回滚时保留 processing，交给下次启动恢复。
             pending = dict(row, status="processing", current_action=verb)
-            return _result(pending, message + "请重启 Demo 后确认。", False, calls)
+            return _result(pending, t("registration.restart", detail=message), False, calls)
 
 
 def _finish(row, verb, outcome, message, calls):
@@ -438,13 +439,13 @@ def _finish(row, verb, outcome, message, calls):
     elif outcome in ("failed", "not_executed"):
         status = "api_failed" if verb == "approve" else "approved"
         if outcome == "not_executed":
-            message = "未执行。" + message
+            message = t("registration.not_run", detail=message)
     else:
         status = "unknown"
     with storage.connection(write=True) as db:
         if not storage.transition(db, env_id, rid, "processing", status,
                                   verb if status == "unknown" else None, expected_action=verb):
-            raise ActionError("本地处理状态已变化，请核对原列表。", 409,
+            raise ActionError(t("registration.local_changed"), 409,
                               _request_data(storage.get_request(db, env_id, rid)))
         storage.log_request(db, env_id, rid, verb, outcome, message)
         return _result(storage.get_request(db, env_id, rid), message, outcome == "success", calls)

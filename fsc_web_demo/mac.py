@@ -1,6 +1,8 @@
 """终端单播 MAC 地址校验与标准化。"""
 import re
 
+from .i18n import t
+
 # 支持连续 12 位、六组两位（分隔符一致）及三组四位点分格式。
 _MAC_PATTERN = re.compile(
     r"[0-9a-f]{12}"
@@ -13,14 +15,14 @@ def normalize_mac(raw: str) -> str:
     """返回 12 位小写地址。错误提示不回显原始输入。"""
     value = raw.strip().lower() if isinstance(raw, str) else ""
     if not _MAC_PATTERN.fullmatch(value):
-        raise ValueError("非法MAC地址格式")
+        raise ValueError(t("api.mac.invalid"))
     cleaned = re.sub(r"[:.-]", "", value)
     if cleaned == "000000000000":
-        raise ValueError("不能使用全零 MAC 地址")
+        raise ValueError(t("api.mac.zero"))
     if cleaned == "ffffffffffff":
-        raise ValueError("不能使用广播 MAC 地址")
+        raise ValueError(t("api.mac.broadcast"))
     if int(cleaned[:2], 16) & 1:
-        raise ValueError("不能使用组播 MAC 地址")
+        raise ValueError(t("api.mac.multicast"))
     return cleaned
 
 

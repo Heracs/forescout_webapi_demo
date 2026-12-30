@@ -1,5 +1,21 @@
 "use strict";
 
+const messages = JSON.parse(document.getElementById("i18n").textContent);
+function t(key, values = {}) {
+    return messages[key].replace(/\{(\w+)\}/g, (_, name) => values[name]);
+}
+
+const language = document.getElementById("language-select");
+// 切换语言只刷新当前页面，不重复发起安全事件页的属性匹配。
+const languageChanged = history.state?.languageChanged;
+if (languageChanged) history.replaceState({...history.state, languageChanged: false}, "");
+language.addEventListener("change", () => {
+    if (language.disabled) return;
+    document.cookie = "fsc_lang=" + language.value + "; Path=/; Max-Age=31536000; SameSite=Lax";
+    history.replaceState({...history.state, languageChanged: true}, "");
+    location.reload();
+});
+
 const panel = document.getElementById("log-panel");
 const result = document.querySelector(".form-result");
 const form = document.querySelector("#setup-form, #request-form");
@@ -19,8 +35,9 @@ if (changes) changes.onmessage = () => {
     document.getElementById("event-confirm")?.setAttribute("hidden", "");
     document.getElementById("event-location")?.replaceChildren();
     document.getElementById("host-result")?.replaceChildren();
+    document.getElementById("policy-form")?.remove();
     panel.replaceChildren();
-    const notice = textNode("a", "badge badge-warn", "环境配置已变更，点击刷新");
+    const notice = textNode("a", "badge badge-warn", t("js.env.changed"));
     notice.href = location.href;
     document.querySelector(".navbar .badge").replaceWith(notice);
 };
@@ -96,15 +113,15 @@ function fieldSearch(names) {
     const box = textNode("div", "field-search", "");
     const input = textNode("input", "", "");
     input.type = "search";
-    input.placeholder = "搜索终端字段，例如 ip、mac、os";
-    input.setAttribute("aria-label", "搜索终端字段");
+    input.placeholder = t("js.fields.placeholder");
+    input.setAttribute("aria-label", t("js.fields.search"));
     const count = textNode("span", "", "");
     const list = textNode("ul", "field-list", "");
     const filter = () => {
         const needle = input.value.trim().toLowerCase();
         const matches = names.filter(name => name.toLowerCase().includes(needle));
-        count.textContent = matches.length + " / " + names.length + " 个字段"
-            + (matches.length > 100 ? " · 显示前 100 个" : "");
+        count.textContent = t("js.fields.count", {matched: matches.length, total: names.length})
+            + (matches.length > 100 ? " · " + t("js.fields.first100") : "");
         list.replaceChildren();
         for (const name of matches.slice(0, 100)) list.append(textNode("li", "", name));
     };
@@ -117,13 +134,13 @@ function fieldSearch(names) {
 async function copyText(value, button, target) {
     try {
         await navigator.clipboard.writeText(value);
-        button.textContent = "已复制脱敏正文";
+        button.textContent = t("js.copy.done");
     } catch {
         if (!target.isConnected || stale) return;
         const area = textNode("textarea", "copy-fallback", value);
         area.readOnly = true;
-        area.setAttribute("aria-label", "请手动复制以下脱敏正文");
-        button.textContent = "请手动复制";
+        area.setAttribute("aria-label", t("js.copy.manualLabel"));
+        button.textContent = t("js.copy.manual");
         target.querySelector(".copy-fallback")?.remove();
         target.prepend(area);
         area.select();
@@ -134,13 +151,14 @@ function renderBody(call) {
     const box = textNode("div", "log-body", "");
     const tabs = textNode("div", "log-tabs", "");
     const body = textNode("div", "", "");
-    const detail = call.path.startsWith("/api/hosts/") && !call.path.includes("?");
+    const detail = call.path === "/api/policies" || call.path.startsWith("/api/hosts?") ||
+        (call.path.startsWith("/api/hosts/") && !call.path.includes("?"));
     let response = call.outcome !== "preview" && Boolean(call.response) &&
         (call.api !== "DEX" || call.outcome !== "success");
     let raw = false;
-    const sides = switchGroup(["Request", "Response"], index => { response = !!index; draw(); });
-    const modes = switchGroup(["Pretty", "Raw"], index => { raw = !!index; draw(); });
-    const copy = tool("复制脱敏正文", () => {
+    const sides = switchGroup([t("js.tabs.request"), t("js.tabs.response")], index => { response = !!index; draw(); });
+    const modes = switchGroup([t("js.tabs.pretty"), t("js.tabs.raw")], index => { raw = !!index; draw(); });
+    const copy = tool(t("js.copy.body"), () => {
         const value = response ? call.copy_response : call.copy_request;
         if (value) copyText(value, copy, body);
     }, "log-copy");
@@ -153,8 +171,8 @@ function renderBody(call) {
         const value = response ? call.response : call.request;
         const safe = response ? call.copy_response : call.copy_request;
         copy.hidden = !safe;
-        copy.textContent = detail ? (response ? "复制查询摘要" : "复制脱敏路径") :
-            response && call.fields ? "复制字段计数" : "复制脱敏正文";
+        copy.textContent = detail ? (response ? t("js.copy.summary") : t("js.copy.path")) :
+            response && call.fields ? t("js.copy.count") : t("js.copy.body");
         if (!response) {
             const headers = Object.entries(call.request_headers || {})
                 .map(([name, text]) => name + ": " + text);
@@ -162,21 +180,21 @@ function renderBody(call) {
         } else if (call.fields?.length) {
             body.append(fieldSearch(call.fields));
         }
-        const label = response ? (detail ? "响应 · 脱敏 JSON，复制仅保留查询摘要" :
-            call.api === "DEX" ? "响应 · 脱敏 STATUS 摘录，复制仅保留状态码" :
-            call.fields ? "响应 · 字段名摘录，搜索覆盖全部字段，复制仅保留计数" : "响应 · 脱敏摘要")
-            : "请求正文 · 已隐藏认证信息";
+        const label = response ? (detail ? t("js.log.host") :
+            call.api === "DEX" ? t("js.log.dex") :
+            call.fields ? t("js.log.fields") : t("js.log.response"))
+            : t("js.log.request");
         body.append(textNode("div", "log-meta", label));
         if (!value) {
-            body.append(textNode("div", "log-message", response ? "无可展示的回执。" : "无请求正文。"));
+            body.append(textNode("div", "log-message", response ? t("js.log.emptyResponse") : t("js.log.emptyRequest")));
         } else {
             let shown = value;
             if (!raw) {
                 try {
-                    shown = pretty(value);
+                    shown = response && call.pretty_response ? call.pretty_response : pretty(value);
                 } catch {
                     raw = true;
-                    body.append(textNode("div", "log-time", "格式化失败，已切换为脱敏原文。"));
+                    body.append(textNode("div", "log-time", t("js.log.formatFailed")));
                 }
             }
             const code = textNode("pre", "log-code", "");
@@ -208,16 +226,16 @@ function renderCall(call, index, open) {
     const row = textNode("details", "log-entry", "");
     const top = textNode("summary", "", "");
     const preview = call.outcome === "preview";
-    const outcomes = {success: "成功", failed: "失败", not_executed: "未执行", unknown: "结果未知", preview: "预览 · 未发送"};
+    const outcomes = {success: t("js.log.success"), failed: t("js.log.failed"), not_executed: t("js.log.skipped"), unknown: t("js.log.unknown"), preview: t("js.log.preview")};
     const style = preview ? "log-preview" : call.outcome === "success" ? "log-status-ok" : "log-status-err";
     row.dataset.outcome = call.outcome;
     top.append(textNode("strong", "log-title", [index + 1, call.api, call.step].join(" · ")),
-        textNode("span", style, outcomes[call.outcome] || "需核对"),
+        textNode("span", style, outcomes[call.outcome] || t("js.log.verify")),
         textNode("div", "log-url", call.method + " " + call.path));
     if (!preview) {
         const info = [];
         if (call.http_status != null) info.push("HTTP " + call.http_status);
-        else info.push(call.sent ? "未收到 HTTP 响应" : "请求未发送");
+        else info.push(call.sent ? t("js.log.noResponse") : t("js.log.notSent"));
         if (call.fsapi_code) info.push(call.fsapi_code);
         if (call.elapsed_ms != null) info.push(call.elapsed_ms + " ms");
         if (call.size_bytes != null) info.push((call.too_large ? "≥ " : "") + call.size_bytes + " B");
@@ -236,7 +254,7 @@ function addCalls(target, calls, collapsed = false) {
             const open = !collapsed && (index === calls.length - 1 || call.outcome !== "success");
             target.append(renderCall(call, index, open));
         } catch {
-            target.append(textNode("div", "log-error", call.message + " 详情无法展示，请核对记录，勿重发。"));
+            target.append(textNode("div", "log-error", call.message + " " + t("js.log.detailFailed")));
         }
     });
 }
@@ -255,7 +273,7 @@ function focusPanel() {
 
 async function previewSetup(button) {
     if (stale || button.disabled) return;
-    const loading = textNode("div", "log-time", "正在生成预览…");
+    const loading = textNode("div", "log-time", t("js.log.loadingPreview"));
     panel.replaceChildren(loading);
     result.textContent = "";
     focusPanel();
@@ -265,20 +283,20 @@ async function previewSetup(button) {
         if (stale || !loading.isConnected) return;
         if (!response.ok || !data.success) {
             loading.className = "log-error";
-            loading.textContent = data.message || "无法生成预览。";
+            loading.textContent = data.message || t("js.log.noPreview");
             return;
         }
         loading.remove();
         addCalls(panel, data.api_calls);
     } catch {
-        loading.textContent = "无法生成预览，请刷新后重试。";
+        loading.textContent = t("js.log.refreshPreview");
     }
 }
 
 function setExpanded(open) {
     inspector.classList.toggle("is-expanded", open);
     expand.setAttribute("aria-expanded", String(open));
-    expand.textContent = open ? "还原" : "放大";
+    expand.textContent = open ? t("js.log.restore") : t("js.log.expand");
     document.querySelector(".split-left").inert = open;
 }
 
@@ -308,7 +326,7 @@ function showResult(message, success) {
 }
 
 function adminLink() {
-    const link = textNode("a", "", "查看登记管理");
+    const link = textNode("a", "", t("js.mac.manage"));
     link.href = "/admin/mac-list/requests";
     return link;
 }
@@ -318,13 +336,9 @@ function confirmAction(row, button) {
     const {list, mac, currentAction} = row.dataset;
     const target = [registrations.dataset.environmentName, list, mac].join(" · ");
     const decision = button.dataset.decision;
-    if (!decision) {
-        return window.confirm(target + "\n确认从该 Forescout 列表删除此 MAC？此操作可能影响设备准入。");
-    }
-    const present = decision === "present";
-    const managed = present && currentAction === "approve" ? "且可由 Demo 管理和删除" : "";
-    return window.confirm(target + "\n确认列表中" + (present ? "存在" : "不存在") +
-        "此 MAC" + managed + "？仅更新本地记录。不确定请取消。");
+    const question = !decision ? t("js.mac.remove") : decision !== "present" ? t("js.mac.absent") :
+        currentAction === "approve" ? t("js.mac.managed") : t("js.mac.present");
+    return window.confirm(target + "\n" + question);
 }
 
 function updateRow(row, data) {
@@ -333,7 +347,7 @@ function updateRow(row, data) {
     if (data.status === "revoked" || data.status === "api_failed") {
         row.remove();
         registrations.querySelector(".empty-requests").hidden = !!registrations.querySelector("tr");
-        return data.status === "revoked" ? "已删除" : "登记失败";
+        return data.status === "revoked" ? t("js.mac.removed") : t("js.mac.failed");
     }
     // 只替换当前登记行，回执始终按纯文本展示。
     const doc = new DOMParser().parseFromString("<table>" + data.row_html + "</table>", "text/html");
@@ -344,19 +358,24 @@ function updateRow(row, data) {
 }
 
 function offerStatusCheck(row, statusUrl) {
-    const check = textNode("button", "btn btn-gray", "查询进度");
+    const check = textNode("button", "btn btn-gray", t("js.mac.check"));
     check.dataset.action = statusUrl;
     row.querySelector(".row-actions").replaceChildren(check);
 }
 
+let pendingRequests = 0;
 async function sendRequest(url, options, timeoutMs = 30000) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    const headers = {...options.headers, "X-Demo-Language": document.documentElement.lang};
+    pendingRequests++;
+    language.disabled = true;
     try {
-        const response = await fetch(url, {...options, signal: controller.signal});
+        const response = await fetch(url, {...options, headers, signal: controller.signal});
         return {response, data: await response.json()};
     } finally {
         clearTimeout(timeout);
+        language.disabled = --pendingRequests > 0;
     }
 }
 
@@ -369,7 +388,7 @@ function addCleanup(item, controls) {
     const box = document.getElementById("pending-cleanups");
     const row = document.createElement("div");
     const target = [box.dataset.environment, item.list_name, item.mac].join(" · ");
-    const button = textNode("button", "btn btn-gray", "已核对清理");
+    const button = textNode("button", "btn btn-gray", t("js.setup.cleanup"));
     button.type = "button";
     button.dataset.action = "/api/setup/confirm-cleanup";
     button.dataset.logId = item.id;
@@ -381,20 +400,20 @@ function addCleanup(item, controls) {
     box.open = true;
     form.elements.server.readOnly = true;
     const env = document.getElementById("active-environment");
-    env.cells[1].textContent = "当前 · 待清理";
+    env.cells[1].textContent = t("js.setup.cleanupPending");
     env.querySelector('[data-action="/setup/delete"]')?.remove();
 }
 
 function showListChecks(checks, controls) {
-    const scenes = {"Demo-Employee": "员工设备登记", "Demo-Supplier": "供应商设备登记",
-        "Demo-IoT": "IoT 设备登记", "Demo-Exception": "例外准入登记"};
+    const scenes = {"Demo-Employee": t("js.setup.employee"), "Demo-Supplier": t("js.setup.supplier"),
+        "Demo-IoT": t("js.setup.iot"), "Demo-Exception": t("js.setup.exception")};
     const issues = checks.filter(check => check.status !== "available");
-    const summary = "DEX 认证通过，" + (checks.length - issues.length) + "/" + checks.length + " 个演示列表可用。";
+    const summary = t("js.setup.summary", {available: checks.length - issues.length, total: checks.length});
     const box = textNode("div", issues.length ? "warning-box" : "log-success", summary);
     for (const {list_name, message, cleanup} of issues) {
-        box.append(textNode("p", "", list_name + " · " + message + "可能影响「" + scenes[list_name] + "」。"));
+        box.append(textNode("p", "", list_name + " · " + message + " " + t("js.setup.impact", {scene: scenes[list_name]})));
         if (cleanup) {
-            box.append(textNode("code", "", "临时 MAC " + cleanup.mac));
+            box.append(textNode("code", "", t("js.setup.temporary", {mac: cleanup.mac})));
             if (cleanup.id) addCleanup(cleanup, controls);
         }
     }
@@ -410,7 +429,7 @@ async function runAction(url, button) {
     const service = button?.dataset.service;
     const cleanup = url === "/api/setup/confirm-cleanup";
     if (cleanup && !window.confirm(button.previousElementSibling.textContent +
-        "\n已核对原列表并确认临时 MAC 不存在？仅更新本地记录，刷新页面将丢弃未保存的修改。")) return;
+        "\n" + t("js.setup.confirmCleanup"))) return;
     const body = cleanup ? listBody({log_id: button.dataset.logId, confirm: "yes"})
         : service ? setupBody(service)
         : source ? new URLSearchParams(new FormData(source)) : undefined;
@@ -435,7 +454,7 @@ async function runAction(url, button) {
     const testingDex = service === "dexapi";
     const registering = form?.id === "request-form";
     panel.replaceChildren(textNode("div", "log-placeholder",
-        testingDex ? "正在验证 DEX 并检查四个演示列表，请勿重复提交。" : "正在处理…"));
+        testingDex ? t("js.setup.testing") : t("js.common.processing")));
     panel.scrollTop = 0;
     try {
         let reply, checking = url === statusUrl;
@@ -446,7 +465,7 @@ async function runAction(url, button) {
             if (stale || !row || checking) throw error;
             // 原动作可能仍在执行。只读本地状态，绝不重发 POST。
             checking = true;
-            panel.textContent = "未收到操作回执，正在查询本地状态…";
+            panel.textContent = t("js.mac.checking");
             reply = await sendRequest(statusUrl, {method: "GET", headers: options.headers});
         }
         if (stale) return;
@@ -458,20 +477,20 @@ async function runAction(url, button) {
         panel.replaceChildren();
         addCalls(panel, calls, testingDex && success);
         if (checking) {
-            panel.textContent = "仅查询本地状态，未重新发送操作。若仍在处理中，请稍后查询进度。";
+            panel.textContent = t("js.mac.statusOnly");
         } else if ((registering || row) && calls.length) {
             const target = data.data.request;
             const subject = target.mac_normalized + " · " + target.list_name;
             panel.prepend(textNode("div", "log-time", subject + (state ? " · " + state : "")));
         } else if (!calls.length) {
-            panel.textContent = data.message || "未返回调用记录。";
+            panel.textContent = data.message || t("js.log.noCalls");
         }
         if (service && data.data?.persisted) {
             document.getElementById(service + "-summary").textContent =
-                "已配置 · " + data.data.summary + " " + data.data.tested_at;
+                t("js.setup.configured", {summary: data.data.summary, time: data.data.tested_at});
         }
         if (!success) {
-            const reason = data?.message || "操作失败。";
+            const reason = data?.message || t("js.common.failed");
             showResult(response.ok ? reason : "HTTP " + response.status + " " + reason, false);
             if (registering && (response.status === 409 || ["unknown", "processing"].includes(data.data?.status))) {
                 result.append(" ", adminLink());
@@ -480,32 +499,32 @@ async function runAction(url, button) {
             stale = true;
             changes?.postMessage("changed");
             try {
-                sessionStorage.setItem("fsc-setup-result", data.message || "配置已更新。");
+                sessionStorage.setItem("fsc-setup-result", data.message || t("js.setup.updated"));
             } catch {
                 // 跳过跨页面提示，仍刷新当前环境。
             }
             location.replace("/setup");
         } else if (checking) {
             result.className = "form-result log-time";
-            result.textContent = row.dataset.mac + " · " + (state || "暂时无法核对状态");
+            result.textContent = row.dataset.mac + " · " + (state || t("js.mac.unavailable"));
         } else if (row) {
             showResult(data.message, true);
         } else if (registering) {
             const target = data.data.request;
-            showResult(target.mac_normalized + " 已登记到 " + target.list_name + "。", true);
+            showResult(t("js.mac.registered", {mac: target.mac_normalized, list: target.list_name}), true);
             result.append(" ", adminLink());
         } else if (testingDex && data.data.checks) {
             showListChecks(data.data.checks, controls);
         } else {
-            showResult(data.message || "连接测试成功。", true);
+            showResult(data.message || t("js.setup.connected"), true);
         }
         if (calls.length) focusPanel();
     } catch (error) {
         if (stale) return;
         panel.replaceChildren();
-        const reason = error.name === "AbortError" ? "请求超时。" : "无法获取有效响应。";
-        showResult(reason + (testingDex ? "请先在 Forescout 核对临时 MAC，勿重复测试。" :
-            "请先核对结果，避免重复提交。"), false);
+        const reason = error.name === "AbortError" ? t("js.common.timeout") : t("js.common.invalid");
+        showResult(reason + " " + (testingDex ? t("js.setup.checkCleanup") :
+            t("js.common.checkResult")), false);
         if (registering) result.append(" ", adminLink());
         if (row) offerStatusCheck(row, statusUrl);
     } finally {
@@ -516,6 +535,7 @@ async function runAction(url, button) {
 }
 
 if (form) {
+    const guide = panel.firstElementChild;
     form.addEventListener("submit", event => {
         event.preventDefault();
         if (!form.querySelector('button[type="submit"]').disabled) runAction(form.action);
@@ -532,7 +552,14 @@ if (form) {
         if (name === "server" || name === "dexapi_username" || name === "dexapi_account") {
             form.elements.dexapi_password.value = "";
         }
-        if (name === "server") panel.replaceChildren();
+        if (form.id === "setup-form" && name !== "name") {
+            panel.replaceChildren(guide);
+            for (const service of ["webapi", "dexapi"]) {
+                if (name === "server" || name.startsWith(service + "_")) {
+                    document.getElementById(service + "-summary").textContent = "";
+                }
+            }
+        }
     });
 }
 
@@ -552,9 +579,9 @@ function offerProperties(input, properties) {
     const select = document.createElement("select");
     select.required = input.required;
     select.setAttribute("aria-label", group.querySelector("label").textContent);
-    select.add(new Option(input.required ? "请选择风险属性" : "不映射", ""));
+    select.add(new Option(input.required ? t("js.event.selectRisk") : t("js.event.unmapped"), ""));
     for (const {tag, label} of properties) select.add(new Option(label + " · " + tag, tag));
-    select.add(new Option("手动填写 Property Tag", "*"));
+    select.add(new Option(t("js.event.manual"), "*"));
     select.value = input.value;
     if (select.selectedIndex < 0) select.value = "*";
     input.hidden = select.value !== "*";
@@ -585,7 +612,7 @@ function setupSecurityEvent(card) {
         const mac = fields.kind.value === "mac";
         const dirty = tags.some(input => input.value !== input.defaultValue);
         const ready = !dirty && config.elements.risk.value && fields.address.value.trim();
-        fields.address.placeholder = mac ? "例如 02:00:00:00:00:01" : ipHint;
+        fields.address.placeholder = mac ? t("js.event.mac") : ipHint;
         button("locate").hidden = !mac;
         button("locate").disabled = !web || !fields.address.value.trim();
         for (const key of ["source", "threat"]) {
@@ -598,10 +625,10 @@ function setupSecurityEvent(card) {
         document.getElementById("event-actions").hidden = Boolean(pending);
         confirm.hidden = !pending;
         document.getElementById("event-hint").textContent = pending ? "" :
-            dirty ? "请在下方确认属性映射。" :
-            !config.elements.risk.value ? "请先在下方配置风险等级属性。" :
-            mac && !expected ? "请先定位终端，再上报或清除风险。" :
-            dex ? "上报与清除会先预览 XML，确认后才发送。" : "";
+            dirty ? t("js.event.confirmMapping") :
+            !config.elements.risk.value ? t("js.event.mapRisk") :
+            mac && !expected ? t("js.event.locate") :
+            dex ? t("js.event.preview") : "";
     }
 
     function reset(changeTarget) {
@@ -651,7 +678,7 @@ function setupSecurityEvent(card) {
         const enabled = card.querySelectorAll("input:enabled, select:enabled, button:enabled");
         enabled.forEach(item => { item.disabled = true; });
         result.textContent = "";
-        const loading = action === "fields" ? "正在读取 Forescout 属性…" : preview ? "正在生成预览…" : "正在处理…";
+        const loading = action === "fields" ? t("js.event.loading") : preview ? t("js.log.loadingPreview") : t("js.common.processing");
         panel.replaceChildren(textNode("div", "log-placeholder", loading));
         const timeout = action === "clear" ? (mac ? 90000 : 65000) : mac && action === "update" ? 50000 : 30000;
         try {
@@ -667,7 +694,7 @@ function setupSecurityEvent(card) {
                     expected = "";
                     locationHint.textContent = "";
                 }
-                showResult(data.message || "操作失败，请核对目标及配置。", false);
+                showResult(data.message || t("js.event.failed"), false);
                 return;
             }
             const info = data.data;
@@ -677,9 +704,10 @@ function setupSecurityEvent(card) {
                 pending = {action: clear ? "clear" : "update", body};
                 confirm.querySelector("strong").textContent = card.dataset.environment + " · " +
                     body.get("address") + (mac ? " → " + expected : "");
-                confirm.querySelector("p").textContent = (clear ? "逐项清除" : "更新") + " " +
-                    scope.map(t => t.value).join("、") + "。将真实调用 DEX，可能触发策略。";
-                button("confirm").textContent = clear ? "确认清除" : "确认上报";
+                const names = scope.map(input => input.value).join(t("js.separator"));
+                confirm.querySelector("p").textContent = clear ? t("js.event.clearScope", {names}) :
+                    t("js.event.updateScope", {names});
+                button("confirm").textContent = clear ? t("js.event.clear") : t("js.event.report");
                 button("confirm").className = clear ? "btn btn-danger" : "btn btn-primary";
             } else if (action === "mapping" || action === "fields") {
                 for (const input of tags) {
@@ -696,16 +724,16 @@ function setupSecurityEvent(card) {
             } else {
                 if (mac && (action === "locate" || action === "query")) {
                     expected = info.ip;
-                    locationHint.textContent = "已定位至 " + expected + "，写入前将再次核对。";
+                    locationHint.textContent = t("js.event.located", {ip: expected});
                 }
                 const risk = action === "query" && info.values?.[config.elements.risk.value];
-                showResult(data.message + (risk ? " 当前风险等级为 " + risk + "。" : ""), true);
+                showResult(data.message + (risk ? " " + t("js.event.risk", {risk}) : ""), true);
                 focusPanel();
             }
         } catch {
             if (stale) return;
             panel.replaceChildren(idle);
-            showResult(writing ? "未收到有效回执，请先核对终端属性，勿重复发送。" : "请求未完成，请核对配置。", false);
+            showResult(writing ? t("js.event.noResponse") : t("js.event.incomplete"), false);
         } finally {
             busy = false;
             if (!stale) {
@@ -729,7 +757,7 @@ function setupSecurityEvent(card) {
     target.addEventListener("submit", event => event.preventDefault());
     config.addEventListener("submit", event => { event.preventDefault(); run("mapping"); });
     refresh();
-    if (web && !config.elements.risk.defaultValue) run("fields");
+    if (!languageChanged && web && !config.elements.risk.defaultValue) run("fields");
 }
 
 const securityEvent = document.getElementById("security-event");
@@ -744,7 +772,7 @@ function hostValue(item) {
 function hostDetails(label, count, render) {
     const details = textNode("details", "host-details", "");
     const title = textNode("summary", "", label);
-    title.append(textNode("span", "", count + " 项"));
+    title.append(textNode("span", "", count === 1 ? t("js.host.item") : t("js.host.items", {count})));
     details.append(title);
     details.addEventListener("toggle", () => {
         if (details.open && details.childElementCount === 1) render(details);
@@ -756,7 +784,7 @@ function hostFields(box, entries) {
     const search = textNode("div", "field-search", "");
     const input = textNode("input", "", "");
     input.type = "search";
-    input.placeholder = "搜索属性名称或属性值";
+    input.placeholder = t("js.host.search");
     input.setAttribute("aria-label", input.placeholder);
     const count = textNode("span", "", "");
     const list = textNode("dl", "host-fields", "");
@@ -767,7 +795,8 @@ function hostFields(box, entries) {
         const text = complex ? JSON.stringify(value, null, 2) : String(value ?? "");
         if (complex || text.length > 160) {
             const detail = textNode("details", "", "");
-            const title = Array.isArray(value) ? value.length + " 条记录" : "查看详情";
+            const title = Array.isArray(value) ? (value.length === 1 ?
+                t("js.host.record") : t("js.host.records", {count: value.length})) : t("js.host.details");
             detail.append(textNode("summary", "", title), textNode("pre", "", text));
             cell.append(detail);
         } else cell.textContent = text || "—";
@@ -782,7 +811,7 @@ function hostFields(box, entries) {
             row.hidden = !key.includes(term);
             if (!row.hidden) hits++;
         }
-        count.textContent = hits ? hits + " / " + entries.length + " 项" : "未找到匹配属性";
+        count.textContent = hits ? t("js.host.count", {matched: hits, total: entries.length}) : t("js.host.noMatch");
     };
     input.addEventListener("input", filter);
     filter();
@@ -805,9 +834,9 @@ function renderHost(box, host, tags) {
     const mac = /^[0-9a-f]{12}$/i.test(rawMac) ? rawMac.match(/../g).join(":").toUpperCase() : rawMac;
     const name = scalar(f.nbthost) || scalar(f.krb_hostname) || scalar(f.hostname);
     const heading = textNode("div", "host-heading", "");
-    heading.append(textNode("h2", "", name || "终端概要"));
-    const online = state(f.online, "在线", "离线");
-    if (online) heading.append(textNode("span", online === "在线" ? "status-approved" : "", online));
+    heading.append(textNode("h2", "", name || t("js.host.summary")));
+    const online = state(f.online, t("js.host.online"), t("js.host.offline"));
+    if (online) heading.append(textNode("span", scalar(f.online).toLowerCase() === "true" ? "status-approved" : "", online));
     box.append(heading);
     const platform = [scalar(os.flavor) || leaf(f.os_classification), scalar(os.arch),
         leaf(f.vendor_classification) || scalar(f.manufacturer_classification)].filter(Boolean);
@@ -818,30 +847,30 @@ function renderHost(box, host, tags) {
 
     function group(title, pairs) {
         const list = textNode("dl", "host-group", "");
-        for (const [label, value] of pairs) {
+        for (const [label, value, isRisk] of pairs) {
             if (!scalar(value)) continue;
             const cell = textNode("dd", "", scalar(value));
-            if (label === "风险等级") cell.replaceChildren(textNode("strong",
+            if (isRisk) cell.replaceChildren(textNode("strong",
                 cell.textContent === "HIGH" ? "log-status-err" : "log-preview", cell.textContent));
             list.append(textNode("dt", "", label), cell);
         }
         if (list.childElementCount) box.append(textNode("h3", "", title), list);
     }
     const risk = key => tags[key] && f["fsapi_" + tags[key]];
-    group("安全风险", [["风险等级", risk("risk")], ["威胁类型", risk("threat")], ["事件来源", risk("source")]]);
-    group("终端信息", [["设备分类", leaf(f.prim_classification)], ["设备型号", f.dpl_model_classification],
-        ["登录用户", f.user], ["所属域", f.nbtdomain], ["登录状态", state(f.is_logged_in, "已登录", "未登录")],
-        ["合规状态", f.compliance_state], ["网卡厂商", f.vendor], ["系统版本", os.version], ["构建版本", os.build]]);
+    group(t("js.host.risk"), [[t("js.host.level"), risk("risk"), true], [t("js.host.threat"), risk("threat")], [t("js.host.source"), risk("source")]]);
+    group(t("js.host.info"), [[t("js.host.function"), leaf(f.prim_classification)], [t("js.host.model"), f.dpl_model_classification],
+        [t("js.host.user"), f.user], [t("js.host.domain"), f.nbtdomain], [t("js.host.login"), state(f.is_logged_in, t("js.host.loggedIn"), t("js.host.loggedOut"))],
+        [t("js.host.compliance"), f.compliance_state], [t("js.host.vendor"), f.vendor], [t("js.host.version"), os.version], [t("js.host.build"), os.build]]);
     const adapters = Array.isArray(f.composite_network_adapters) ? f.composite_network_adapters : [];
     const names = adapters.map(item => scalar(item?.adapter_device_name)).filter(Boolean);
-    group("网络接入信息", [["网络适配器", names.join("、")], ["接入交换机", f.sw_ip], ["交换机名称", f.sw_hostname],
-        ["接入端口", scalar(f.sw_port_desc) || f.sw_port], ["VLAN", scalar(f.sw_port_vlan) || f.vlan],
-        ["VLAN 名称", f.sw_port_vlan_name],
-        ["无线 SSID", f.wifi_ssid], ["无线 AP", f.wifi_ap_name]]);
+    group(t("js.host.network"), [[t("js.host.adapters"), names.join(t("js.separator"))], [t("js.host.switch"), f.sw_ip], [t("js.host.switchName"), f.sw_hostname],
+        [t("js.host.port"), scalar(f.sw_port_desc) || f.sw_port], ["VLAN", scalar(f.sw_port_vlan) || f.vlan],
+        [t("js.host.vlanName"), f.sw_port_vlan_name],
+        [t("js.host.ssid"), f.wifi_ssid], [t("js.host.ap"), f.wifi_ap_name]]);
 
-    for (const [key, label] of [["comp_application", "已安装应用程序"], ["process_no_ext", "正在运行的进程"],
-        ["service", "正在运行的服务"], ["service_installed", "已安装的服务"], ["openports", "开放端口"],
-        ["in-group", "所属终端组"]]) {
+    for (const [key, label] of [["comp_application", t("js.host.apps")], ["process_no_ext", t("js.host.processes")],
+        ["service", t("js.host.services")], ["service_installed", t("js.host.installed")], ["openports", t("js.host.ports")],
+        ["in-group", t("js.host.groups")]]) {
         const values = f[key];
         if (!Array.isArray(values) || !values.length) continue;
         box.append(hostDetails(label, values.length, section => {
@@ -850,49 +879,183 @@ function renderHost(box, host, tags) {
             section.append(textNode("pre", "", lines.join("\n")));
         }));
     }
-    if (entries.length) box.append(hostDetails("全部终端属性", entries.length, section => hostFields(section, entries)));
+    if (entries.length) box.append(hostDetails(t("js.host.all"), entries.length, section => hostFields(section, entries)));
+}
+
+function hostList(hosts, inspect) {
+    if (!hosts.length) return textNode("p", "form-result log-time", t("js.host.none"));
+    const table = textNode("table", "host-list", "");
+    table.createCaption().textContent = t("js.host.returned", {count: hosts.length});
+    const header = table.createTHead().insertRow();
+    for (const label of ["IP", "MAC", t("js.host.open")]) header.append(textNode("th", "", label));
+    const rows = table.createTBody();
+    for (const {ip, mac, address} of hosts) {
+        const row = rows.insertRow();
+        row.insertCell().textContent = ip || "—";
+        row.insertCell().textContent = mac || "—";
+        const action = row.insertCell();
+        if (address) action.append(tool(t("js.host.open"), event => {
+            const target = {address};
+            if (ip && mac) target.expected_mac = mac;
+            inspect(target, event.currentTarget);
+        }));
+        else action.textContent = "—";
+    }
+    return table;
 }
 
 function setupHostQuery(query) {
-    const address = query.elements.address;
-    const submit = query.querySelector("button");
+    const classify = document.getElementById("classification-form");
+    const byPolicy = document.getElementById("policy-form");
+    const {filter, policy, rule} = byPolicy.elements;
+    const refresh = byPolicy.querySelector("[data-catalog]");
+    let policies = null;
+    const tabs = document.querySelectorAll("#query-tabs button");
     const box = document.getElementById("host-result");
     const idle = panel.firstElementChild;
+    let current = query;
+
     function reset() {
         if (stale) return;
-        submit.disabled = false;
+        current.querySelector('[type="submit"]').disabled = current === byPolicy && !policy.value;
         result.textContent = "";
         box.replaceChildren();
         panel.replaceChildren(idle);
     }
-    address.addEventListener("input", reset);
-    query.addEventListener("submit", async event => {
-        event.preventDefault();
-        if (stale || submit.disabled) return;
+
+    function activate(id) {
+        if (stale) return;
+        for (const tab of tabs) {
+            const section = document.getElementById(tab.getAttribute("aria-controls"));
+            const active = section.id === id;
+            tab.classList.toggle("active", active);
+            tab.setAttribute("aria-pressed", String(active));
+            section.hidden = !active;
+            if (active) current = section;
+        }
+        history.replaceState({...history.state, hostMode: id}, "");
         reset();
-        const loading = textNode("div", "log-time", "正在查询终端…");
+        if (current === byPolicy && !policies) loadPolicies();
+    }
+    for (const tab of tabs) {
+        const id = tab.getAttribute("aria-controls");
+        tab.addEventListener("click", () => { if (id !== current.id) activate(id); });
+        if (history.state?.hostMode === id) activate(id);
+    }
+
+    function displayCalls(calls) {
+        panel.replaceChildren();
+        addCalls(panel, calls);
+        if (!calls.length) panel.append(idle);
+        panel.scrollTop = 0;
+    }
+
+    async function run(url, body, display, message = t("js.host.loading")) {
+        if (stale) return;
+        reset();
+        const loading = textNode("div", "log-time", message);
         panel.replaceChildren(loading);
+        const submit = current.querySelector('[type="submit"]');
         submit.disabled = true;
         try {
-            const body = new URLSearchParams({address: address.value.trim()});
-            const {response, data} = await sendRequest(query.action,
-                {method: "POST", headers: environmentHeaders(), body});
+            const {response, data} = await sendRequest(url, {method: "POST", headers: environmentHeaders(), body});
+            // Any edit or tab change detaches this request's loading indicator.
             if (stale || !loading.isConnected) return;
-            submit.disabled = false;
+            submit.disabled = current === byPolicy && !policy.value;
             const calls = data.api_calls || [];
-            if (response.ok && data.success) {
-                const {host} = JSON.parse(calls[calls.length - 1].response);
-                renderHost(box, host, data.data.tags);
-            } else showResult(data.message || "终端查询失败。", false);
-            panel.replaceChildren();
-            addCalls(panel, calls);
-            if (!calls.length) panel.append(idle);
-            panel.scrollTop = 0;
+            if (response.ok && data.success) display(data.data, calls);
+            else showResult(data.message || t("js.host.failed"), false);
+            displayCalls(calls);
         } catch (error) {
             if (stale || !loading.isConnected) return;
             reset();
-            showResult(error.name === "AbortError" ? "查询超时，请检查服务器连接。" : "未收到有效的终端查询结果。", false);
+            showResult(error.name === "AbortError" ? t("js.host.timeout") : t("js.host.invalid"), false);
         }
+        return true;
+    }
+
+    function detail(target) {
+        return run(query.action, new URLSearchParams(target), (data, calls) => {
+            const {host} = JSON.parse(calls[calls.length - 1].response);
+            renderHost(box, host, data.tags);
+        });
+    }
+
+    function matches(data, calls) {
+        const list = hostList(data.hosts, async (target, button) => {
+            if (!await detail(target)) return;
+            const back = tool(t("js.host.back"), () => {
+                reset();
+                box.append(list);
+                displayCalls(calls);
+                button.focus();
+            }, "host-back");
+            box.prepend(back);
+            back.focus();
+        });
+        box.append(list);
+    }
+
+    function setRules() {
+        const selected = policies?.find(item => item.id === policy.value);
+        rule.replaceChildren(new Option(t("js.policy.all"), ""));
+        rule.disabled = !selected?.rules.length;
+        if (selected) {
+            for (const item of selected.rules) rule.add(new Option(item.name, item.id));
+        }
+    }
+
+    function filterPolicies() {
+        const term = filter.value.trim().toLowerCase();
+        const choices = policies.filter(item => item.name.toLowerCase().includes(term));
+        policy.disabled = !choices.length;
+        policy.replaceChildren(new Option(choices.length ? t("js.policy.choose") : t("js.policy.none"), ""));
+        for (const item of choices) policy.add(new Option(item.name, item.id));
+        setRules();
+    }
+
+    async function loadPolicies() {
+        policies = null;
+        refresh.disabled = filter.disabled = policy.disabled = true;
+        filter.value = "";
+        policy.replaceChildren();
+        setRules();
+        const done = await run(refresh.dataset.catalog, new URLSearchParams(), data => {
+            policies = data.policies;
+            filter.disabled = !policies.length;
+            filterPolicies();
+        }, t("js.policy.loading"));
+        if (done) refresh.disabled = false;
+    }
+
+    refresh.addEventListener("click", loadPolicies);
+    filter.addEventListener("input", () => { filterPolicies(); reset(); });
+    policy.addEventListener("change", () => { setRules(); reset(); });
+    rule.addEventListener("change", reset);
+    byPolicy.addEventListener("submit", event => {
+        event.preventDefault();
+        if (!policy.value) return;
+        // Keep signed policy and rule IDs as strings, even beyond Number.MAX_SAFE_INTEGER.
+        run(byPolicy.action, new URLSearchParams({matchRuleId: rule.value || policy.value}), matches);
+    });
+
+    query.addEventListener("input", reset);
+    query.addEventListener("submit", event => {
+        event.preventDefault();
+        detail({address: query.elements.address.value.trim()});
+    });
+    classify.addEventListener("input", reset);
+    classify.addEventListener("submit", event => {
+        event.preventDefault();
+        const body = new URLSearchParams();
+        for (const input of classify.querySelectorAll("input")) {
+            if (input.value.trim()) body.set(input.name, input.value.trim());
+        }
+        if (!body.toString()) {
+            reset();
+            return showResult(t("js.host.required"), false);
+        }
+        run(classify.action, body, matches);
     });
 }
 

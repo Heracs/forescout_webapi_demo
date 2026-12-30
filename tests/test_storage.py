@@ -129,6 +129,11 @@ def test_unique_active_mac_list_per_environment():
             storage.delete_environment(db, a)
 
 
+def get_logs(db, env_id, rid):
+    return db.execute("SELECT * FROM api_logs WHERE environment_id=? AND request_id IS ?",
+                      (env_id, rid)).fetchall()
+
+
 def test_log_ownership_and_cleanup():
     with temporary_database(), storage.connection(write=True) as db:
         a = storage.save_environment(db, {"name": "A"})
@@ -139,9 +144,9 @@ def test_log_ownership_and_cleanup():
             with raises(sqlite3.IntegrityError):
                 db.execute(sql, params)
         db.execute(sql, (a, rid))
-        assert storage.get_logs(db, b, rid) == []
-        log, = storage.get_logs(db, a, rid)
-        assert log["action"] == "approve" and "details" not in log
+        assert get_logs(db, b, rid) == []
+        log, = get_logs(db, a, rid)
+        assert log["action"] == "approve" and log["details"] is None
         db.execute("INSERT INTO api_logs (environment_id, action, cleanup_pending) VALUES (?, 'test', 1)", (b,))
         info_a, info_b = storage.list_environments(db)
         assert info_a["has_open"] and info_a["has_records"] and not info_a["has_cleanup"]
@@ -150,7 +155,7 @@ def test_log_ownership_and_cleanup():
         assert storage.get_environment(db, b) is not None
         db.execute("UPDATE api_logs SET cleanup_pending=0 WHERE environment_id=?", (b,))
         storage.delete_environment(db, b)
-        assert storage.get_logs(db, b, None) == []
+        assert get_logs(db, b, None) == []
 
 
 def test_finished_checks_leave_no_history():
@@ -262,15 +267,14 @@ def test_failed_log_rolls_back_status():
         with storage.connection(write=True) as db:
             row = storage.get_request(db, a, rid)
             assert row["status"] == "processing" and row["current_action"] == "approve"
-            assert not storage.get_logs(db, a, rid)
+            assert not get_logs(db, a, rid)
             assert storage.transition(db, a, rid, "processing", "approved", expected_action="approve")
             storage.log_request(db, a, rid, "approve", "success", "登记成功")
         with storage.connection() as db:
             row = storage.get_request(db, a, rid)
             assert row["status"] == "approved" and row["current_action"] is None
-            log, = storage.get_logs(db, a, rid)
-            assert log["result"] == "success" and "details" not in log
-            assert db.execute("SELECT details FROM api_logs").fetchone()[0] is None
+            log, = get_logs(db, a, rid)
+            assert log["result"] == "success" and log["details"] is None
 
 
 def test_recover_interrupted_operations_once():
@@ -290,11 +294,11 @@ def test_recover_interrupted_operations_once():
             assert storage.recover_processing(db) == 0
             pending = storage.get_request(db, other_env, untouched)
             assert pending["status"] == "pending" and pending["confirmation_id"] == ""
-            assert storage.get_logs(db, other_env, untouched) == []
+            assert get_logs(db, other_env, untouched) == []
             for env_id, rid, action in interrupted:
                 row = storage.get_request(db, env_id, rid)
                 assert row["status"] == "unknown" and row["current_action"] == action
-                log, = storage.get_logs(db, env_id, rid)
+                log, = get_logs(db, env_id, rid)
                 assert log["result"] == "unknown" and log["summary"]
                 assert row["confirmation_id"] == str(log["id"])
                 assert row in storage.get_requests(db, env_id)
@@ -341,12 +345,12 @@ def test_legacy_details_not_returned_and_past_retention_cleared():
             db.execute("UPDATE api_logs SET details='legacy content'")
             db.execute("UPDATE api_logs SET created_at=datetime('now','localtime','-8 days') WHERE id=?", (log,))
         storage.init_db()
-        assert "save_details" not in actions.page_data()
+        page = actions.page_data(include_requests=True)
+        assert "save_details" not in page and "legacy content" not in str(page)
         with storage.connection() as db:
-            entry, = storage.get_logs(db, 1, rid)
-            assert entry["summary"] == "旧摘要" and "details" not in entry and "detail_state" not in entry
+            entry, = get_logs(db, 1, rid)
+            assert entry["summary"] == "旧摘要" and entry["details"] == "legacy content"
             assert db.execute("SELECT details FROM api_logs WHERE id=?", (log,)).fetchone()[0] is None
-            assert db.execute("SELECT details FROM api_logs WHERE request_id=?", (rid,)).fetchone()[0] == "legacy content"
             assert storage.pending_cleanups(db, 1)[0]["mac"] == "020000000001"
 
 
